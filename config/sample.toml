@@ -59,6 +59,23 @@ restart_backoff_ms = 1000
 audit_retention_days = 30
 
 # ---------------------------------------------------------------------------
+# [metrics] — the stored metrics history
+# ---------------------------------------------------------------------------
+# Every sample_interval_secs the server samples every counter, gauge and
+# operation latency of the engine and of each store, and keeps the samples
+# in the system namespace system_metrics for retention_hours. Rates and
+# latency percentiles are read from the difference between two samples
+# (GET /admin/metrics/history). The samples skip the WAL: a crash loses at
+# most the last minute of history.
+[metrics]
+
+# Seconds between two samples.
+sample_interval_secs = 10
+
+# Hours a sample is kept.
+retention_hours = 24
+
+# ---------------------------------------------------------------------------
 # [api] — HTTP server settings
 # ---------------------------------------------------------------------------
 [api]

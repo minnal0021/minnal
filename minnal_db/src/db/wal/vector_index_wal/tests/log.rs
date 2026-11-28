@@ -251,7 +251,7 @@ fn a_record_too_large_for_a_segment_writes_nothing() {
 #[test]
 fn sync_covers_earlier_appends_and_skips_when_idle() {
     let dir = TempDir::new().unwrap();
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::new(EngineMetrics::default());
     let (wal, report) = VectorIndexWal::open(dir.path(), SMALL_SEGMENT, Arc::clone(&metrics)).unwrap();
     assert_eq!(wal.durable_tail(), report.tail);
     wal.sync().unwrap();
@@ -318,7 +318,7 @@ fn concurrent_appends_and_syncs_lose_nothing() {
 #[test]
 fn counters_count_appends_bytes_and_fsyncs() {
     let dir = TempDir::new().unwrap();
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::new(EngineMetrics::default());
     let (wal, _) = VectorIndexWal::open(dir.path(), DEFAULT_SEGMENT_SIZE, Arc::clone(&metrics)).unwrap();
     append_n(&wal, 7);
     wal.sync().unwrap();

@@ -62,7 +62,7 @@ impl Database {
     /// of every live namespace's snapshot plus the global instance — which holds
     /// the WAL-GC counters (not attributable to one namespace) and the folded
     /// totals of every dropped namespace (so the aggregate stays monotonic).
-    pub fn metrics_snapshot(&self) -> crate::support::metrics::MetricsSnapshot {
+    pub fn metrics_snapshot(&self) -> crate::metrics::EngineMetricsSnapshot {
         let mut agg = self.metrics.snapshot();
         for store in self.stores.read().values() {
             if let Some(m) = store.metrics() {
@@ -78,7 +78,7 @@ impl Database {
     /// the `vector_wal_*` counters belong to the two shared logs and are not
     /// attributed to any namespace — they are always `0` here and only
     /// populated in [`Self::metrics_snapshot`].
-    pub fn metrics_snapshot_for(&self, name: &str) -> Result<crate::support::metrics::MetricsSnapshot> {
+    pub fn metrics_snapshot_for(&self, name: &str) -> Result<crate::metrics::EngineMetricsSnapshot> {
         let ns_id = self
             .registry
             .read()
@@ -93,9 +93,9 @@ impl Database {
 
     /// Per-namespace operational counters for every live namespace, keyed by
     /// namespace name. Excludes the global WAL-GC/retired accumulator.
-    pub fn metrics_snapshot_by_namespace(&self) -> Vec<(String, crate::support::metrics::MetricsSnapshot)> {
+    pub fn metrics_snapshot_by_namespace(&self) -> Vec<(String, crate::metrics::EngineMetricsSnapshot)> {
         let registry = self.registry.read();
-        let mut out: Vec<(String, crate::support::metrics::MetricsSnapshot)> = self
+        let mut out: Vec<(String, crate::metrics::EngineMetricsSnapshot)> = self
             .stores
             .read()
             .iter()

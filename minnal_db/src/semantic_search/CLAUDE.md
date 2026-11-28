@@ -17,7 +17,6 @@ Implements IVF (Inverted File Index) clustering with RaBitQ quantisation for two
 | `quantisation/rotation.rs` | `FhtKacRotator`: the seeded random rotation codes are computed in (format pinned by `output_is_pinned_for_a_fixed_seed`) |
 | `service/mod.rs` | Embedding orchestration: `embed_document` / `embed_query`, the startup probe `check_embedding_service`; `search()` two-pass ANN and `SCORING_GATE` |
 | `service/embedding_service.rs` | Raw HTTP client for the embedding service (`/embedding/{model}/…`, `/healthcheck`) |
-| `metrics/corruption.rs` | Per-namespace counters of corrupt index entries search skipped (`GET /admin/indices/vector/corruption-metrics`); re-exported as `semantic_search::metrics` |
 | `eval/beir.rs` | `#[ignore]`d BEIR relevance eval through the live embedding service against a given centroid file (`MINNAL_BEIR_CENTROIDS`); the frozen-embedding `eval_frozen` is the one gates use |
 | `partition_admin.rs` | `SemanticSearchContext`'s partition admin: health, centres, recall check, probe trace, server settings, history, background rebuild (`DocStore` checks the namespace and passes the call on) |
 | `vector_kv/` | Vector↔KV bridge over raw namespaces: `mod.rs` (namespace names, sparse meta, upsert/delete, `DbVectorStore`), `queue.rs` (embed queue), `partition.rs` (centres, postings), `query_cache.rs`, `crash_point.rs`, `tests/`. The path stays flat: `pub use` keeps everything at `vector_kv::` |

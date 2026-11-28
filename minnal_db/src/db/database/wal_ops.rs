@@ -179,7 +179,7 @@ impl Database {
             match kv_store.seal_and_flush_to_level0() {
                 Ok(()) => {
                     flushed += 1;
-                    crate::support::metrics::Metrics::bump(&self.metrics.vector_wal_pin_flushes);
+                    crate::metrics::EngineMetrics::bump(&self.metrics.vector_wal_pin_flushes);
                 }
                 Err(e) => warn!("[vector index WAL] failed to flush ns={ns_id} holding the retired cut: {e:?}"),
             }

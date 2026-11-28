@@ -1434,10 +1434,17 @@ value. There are two distinct kinds:
 - **Operational metrics** (`GET /admin/storage/ops-metrics`) — runtime counters of
   *what the engine is doing* (throughput, read-path efficiency, compaction/GC
   activity). They are in-memory `AtomicU64`s, **not persisted** — every restart
-  starts them at zero. Cumulative since process start; sample twice to compute a
-  rate. Recorded **per namespace** and also available broken out via
+  starts them at zero. Cumulative since process start. Recorded **per namespace** and also available broken out via
   `GET /admin/storage/ops-metrics/by-namespace` and
-  `GET /admin/storage/stores/{ns}/ops-metrics` (see below).
+  `GET /admin/storage/stores/{ns}/ops-metrics` (see below). Their rates over
+  time come from the metrics history (next item).
+- **Metrics history** (`GET /admin/metrics/history`) — the same counters, plus
+  each operation's latency and a few gauges, sampled every
+  `[metrics] sample_interval_secs` (10 s) and kept in the system namespace
+  `system_metrics` for `retention_hours` (24 h). It answers with rates per
+  second and latency percentiles over a window, and **survives restarts**:
+  each run of the server is listed, and no rate spans a restart. See
+  [Metrics history](#metrics-history--get-adminmetricshistory) below.
 - **Storage metrics** (the other `/admin/storage/*` GET endpoints) — structural
   snapshots of *how big the engine is* and *how much dead space it holds*. These
   are **recomputed from on-disk state** (WAL metadata, the LSM's SSTable files, value-log
@@ -1452,6 +1459,7 @@ value. There are two distinct kinds:
 | Endpoint | Kind | Survives restart? |
 |----------|------|-------------------|
 | `GET /admin/storage/ops-metrics` | Runtime counters | **No** (see startup-repopulation note) |
+| `GET /admin/metrics/history` | Rates and latencies from stored samples | **Yes** (kept `retention_hours`; a crash loses the last minute) |
 | `GET /admin/storage/health` | Liveness / uptime | `uptime_s` **No**; `status` n/a |
 | `GET /admin/storage/stats` | Value-log aggregate | **Yes** |
 | `GET /admin/storage/wal` | WAL metadata | **Yes** |
@@ -1558,6 +1566,75 @@ returning the same grouped shape as the engine endpoint:
 
 Neither per-namespace view has `index_overlay`: the write-buffer budget is shared
 by every field of every namespace.
+
+#### Metrics history — `GET /admin/metrics/history`
+
+The counters above are running totals, so on their own they say how much work
+was done since the server started, not how fast it is being done now. The
+server therefore samples them: every `sample_interval_secs` (default 10 s) the
+metrics recorder takes a **sample** of the whole engine and of every store and
+writes it to the system namespace `system_metrics`, where it is kept for
+`retention_hours` (default 24 h; both are in the `[metrics]` table of the config
+file). The history endpoints subtract consecutive samples into per-second
+rates and latency percentiles.
+
+| Endpoint | What it covers |
+|----------|----------------|
+| `GET /admin/metrics/history?window_s=3600` | The whole engine: every store and the system namespaces |
+| `GET /admin/metrics/stores/{ns}/history?window_s=3600` | One store, its vector-index namespaces included (`404` for an unknown store) |
+
+`window_s` is how far back to read (default 3,600, at most the retention). The
+answer holds one list per metric with a value per **point**; a point covers the
+time between two samples, at least `step_ms` long. The step grows with the
+window, so any window comes back as at most 360 points.
+
+```json
+{
+  "now_ms": 1795901107915,
+  "window_ms": 60000,
+  "sample_interval_ms": 2000,
+  "started_at_ms": 1795901054985,
+  "step_ms": 2000,
+  "at_ms":   [1795901048135, 1795901059014],
+  "span_ms": [2000, 4000],
+  "rates":  { "puts": [0.0, 10.0] },
+  "gauges": { "vector_queue_depth": [0, 0] },
+  "operations": {
+    "get": {
+      "per_second": [0.0, 12.5], "errors_per_second": [0.0, 0.0],
+      "mean_ms": [null, 0.101], "p50_ms": [null, 0.078], "p95_ms": [null, 0.219], "p99_ms": [null, 0.304],
+      "window": { "count": 125, "errors": 0, "mean_ms": 0.096, "p50_ms": 0.079, "p95_ms": 0.216, "p99_ms": 0.3 }
+    }
+  },
+  "runs": [
+    { "started_at_ms": 1795900898096, "first_sample_ms": 1795901046135, "last_sample_ms": 1795901048135 },
+    { "started_at_ms": 1795901054985, "first_sample_ms": 1795901055014, "last_sample_ms": 1795901107013 }
+  ]
+}
+```
+
+- `at_ms` is when each point ends and `span_ms` how long it covers.
+- `rates` has every counter of the ops-metrics endpoints, per second, for
+  counters that moved in the window. Counter names are the ops-metrics
+  field names (`puts`, `scans`, `wal_commit_rounds`, `vlog_gc_bytes_reclaimed`, …),
+  plus `vector_sparse_corrupt_skipped` and `vector_dense_corrupt_skipped`.
+- `gauges` are values read at each sample: `vector_queue_depth` (documents waiting
+  to be embedded), `field_index_pending` (field-index changes queued and not yet
+  applied), and for the engine `index_overlay_bytes` and `stores`.
+- `operations` covers every operation that ran: `get`, `put`, `delete`, `scan`
+  (one page), `query` (a field-index query), `search`, `filtered_search`, and
+  `embed` (the vector worker embedding one document). Each is timed inside the
+  doc store, so the figure leaves out HTTP and JSON. A failed operation counts in
+  `errors_per_second`. Latency is read from histograms with four buckets per
+  doubling, so a percentile is within about 25% of the true value. `window`
+  sums the whole window.
+- `runs` lists each run of the server with samples in the window. The counters
+  start again from zero at a restart, so a point never spans two runs: a new
+  run is a restart, and the time between runs is time the server was down.
+
+The samples skip the WAL. History is best-effort: a crash loses the samples not
+yet flushed, at most about a minute's worth. The recorder's own writes show in
+the engine's `no_wal_puts`.
 
 #### Storage metrics — field reference
 
@@ -1736,6 +1813,8 @@ Storage diagnostics and engine operations. Not intended for application traffic.
 | `GET` | `/admin/storage/ops-metrics` | `200` | Engine-wide operational counters since startup (reads/writes/lookups/compaction/GC) |
 | `GET` | `/admin/storage/ops-metrics/by-namespace` | `200` | The same counters broken out per namespace |
 | `GET` | `/admin/storage/stores/{ns}/ops-metrics` | `200` | Operational counters for one namespace |
+| `GET` | `/admin/metrics/history` | `200` | Engine rates, operation latencies, gauges and server runs over a window (`?window_s=`) |
+| `GET` | `/admin/metrics/stores/{ns}/history` | `200` | The same for one store |
 | `GET` | `/admin/storage/wal` | `200` | WAL metadata snapshot |
 | `GET` | `/admin/storage/vector-index-wal` | `200` | Vector index WAL: segments, tail, retired cut, namespaces holding it |
 | `GET` | `/admin/storage/lsm` | `200` | LSM manifest for every namespace |

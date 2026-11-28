@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use minnal_db::MetricsSnapshot;
+use minnal_db::EngineMetricsSnapshot;
 use minnal_db::doc_store::DocStore;
 use serde::Serialize;
 
@@ -46,7 +46,7 @@ pub(crate) struct Counters {
 
 impl Counters {
     pub(crate) async fn take(ctx: &Ctx) -> Self {
-        let m: MetricsSnapshot = ctx.target.store.db().ops_metrics();
+        let m: EngineMetricsSnapshot = ctx.target.store.db().ops_metrics();
         let (mut splits, mut merges, mut reassigns, mut postings) = (0, 0, 0, 0);
         if let Ok((_, h, _)) = ctx.target.store.vector_partition_health(&ctx.target.ns, false).await {
             (splits, merges, reassigns, postings) = (h.maintenance.splits, h.maintenance.merges, h.maintenance.reassigns, h.postings as u64);

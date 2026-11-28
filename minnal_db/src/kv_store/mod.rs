@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::support::metrics::Metrics;
+use crate::metrics::EngineMetrics;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::kv_store::index_set::{CheckpointRequests, IndexApplyWake, IndexGapSink, NamespaceIndexSet, RowIdFn, RowToKeyFn};
@@ -226,7 +226,7 @@ pub struct KVStore {
 
     /// Engine-wide operational counters, shared from `Database` via
     /// [`set_metrics`](Self::set_metrics). `None` for a standalone store (tests).
-    pub(crate) metrics: OnceLock<Arc<crate::support::metrics::Metrics>>,
+    pub(crate) metrics: OnceLock<Arc<crate::metrics::EngineMetrics>>,
 
     /// Test-only crash point: when set, a GC pass returns the moment its segments are
     /// unlinked, skipping everything after. It exists to prove the *ordering* of
@@ -391,14 +391,14 @@ impl KVStore {
 
     /// Attach the engine-wide operational counters, propagating them to the LSM
     /// tree as well (called once by `Database` after open).
-    pub(crate) fn set_metrics(&self, metrics: Arc<crate::support::metrics::Metrics>) {
+    pub(crate) fn set_metrics(&self, metrics: Arc<crate::metrics::EngineMetrics>) {
         self.lsm.set_metrics(metrics.clone());
         let _ = self.metrics.set(metrics);
     }
 
     /// The operational counters, if attached. `None` for a standalone store.
     #[inline]
-    pub(crate) fn metrics(&self) -> Option<&crate::support::metrics::Metrics> {
+    pub(crate) fn metrics(&self) -> Option<&crate::metrics::EngineMetrics> {
         self.metrics.get().map(|m| m.as_ref())
     }
 

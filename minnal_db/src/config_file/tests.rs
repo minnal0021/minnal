@@ -72,6 +72,10 @@ max_restarts = 8
 restart_backoff_ms = 250
 audit_retention_days = 9
 
+[metrics]
+sample_interval_secs = 7
+retention_hours = 5
+
 [vector_index]
 retry_wait_secs = 21
 max_retries = 22
@@ -201,6 +205,13 @@ fn every_key_reaches_the_lifecycle_config() {
     assert_eq!(file.audit_retention(), Duration::from_secs(9 * 86_400));
 }
 
+#[test]
+fn every_key_reaches_the_metrics_config() {
+    let crate::metrics::MetricsConfig { sample_interval, retention } = parse(EVERY_KEY).metrics_config();
+    assert_eq!(sample_interval, Duration::from_secs(7));
+    assert_eq!(retention, Duration::from_secs(5 * 3600));
+}
+
 #[cfg(all(feature = "doc-store", feature = "semantic-search"))]
 #[test]
 fn every_key_reaches_the_semantic_search_config() {
@@ -260,6 +271,7 @@ fn an_empty_file_is_the_default_config() {
     {
         assert_eq!(file.lifecycle_config(), crate::namespace_lifecycle::LifecycleConfig::default());
         assert_eq!(file.audit_retention(), crate::defaults::lifecycle::AUDIT_RETENTION);
+        assert_eq!(file.metrics_config(), crate::metrics::MetricsConfig::default());
         assert_eq!(
             file.semantic_search.index_defaults(),
             crate::vector_index::vector_settings::IndexDefaults::default()
@@ -337,6 +349,7 @@ fn unknown_keys_and_tables_are_refused() {
         "value_log",
         "recovery",
         "lifecycle",
+        "metrics",
         "vector_index",
         "semantic_search",
         "semantic_search.maintenance",
@@ -379,6 +392,9 @@ fn out_of_range_values_are_refused() {
         "[thresholds]\ntail_gc_min_garbage_pct = 101.0\n",
         "[thresholds]\nsegment_gc_threshold = 30.0\nvalue_log_waste_threshold = 30.0\n",
         "[lifecycle]\naudit_retention_days = 0\n",
+        "[metrics]\nsample_interval_secs = 0\n",
+        "[metrics]\nretention_hours = 0\n",
+        "[metrics]\nsample_interval_secs = 3600\nretention_hours = 1\n",
         "[semantic_search.maintenance]\nthreads = 0\n",
         "[semantic_search.maintenance]\nthreads = 65\n",
         "[[semantic_search.supported_models]]\nname = \"\"\ndimension = 8\n",

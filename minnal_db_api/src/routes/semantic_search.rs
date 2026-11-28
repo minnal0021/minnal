@@ -60,7 +60,6 @@
 //! | Embedding service unreachable or returned an error    | 500    |
 
 use crate::limits::Limit;
-use std::sync::Arc;
 
 use axum::{
     Json,
@@ -71,7 +70,6 @@ use axum::{
 use minnal_db::doc_store::schema::vector_settings::SearchSpec;
 use minnal_db::{DocId, DocStoreError, Pagination};
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 use crate::{AppState, error::AppError, id::doc_id_to_value};
@@ -296,7 +294,7 @@ async fn key_type_for(state: &AppState, ns: &str) -> Result<minnal_db::KeyType, 
 }
 
 /// Decode raw `QueryResult` bytes into API-friendly [`SemanticSearchResult`]s,
-/// fetching all stored document values in parallel.
+/// reading every result's document in one batch.
 async fn decode_results(
     raw: Vec<minnal_db::semantic_search::index::vector_index::QueryResult>,
     key_type: minnal_db::KeyType,
@@ -314,21 +312,8 @@ async fn decode_results(
         .map(|r| DocId::from_bytes(&r.document_id, key_type).map_err(AppError::from))
         .collect::<Result<_, _>>()?;
 
-    // Fetch all documents in parallel.
-    let mut join_set: JoinSet<(usize, Result<Option<serde_json::Value>, DocStoreError>)> = JoinSet::new();
-    let store = Arc::clone(&state.store);
-    let ns_owned = ns.to_string();
-    for (idx, doc_id) in doc_ids.iter().copied().enumerate() {
-        let store = Arc::clone(&store);
-        let ns = ns_owned.clone();
-        join_set.spawn(async move { (idx, store.get(&ns, doc_id).await) });
-    }
-
-    let mut documents: Vec<Option<serde_json::Value>> = vec![None; n];
-    while let Some(res) = join_set.join_next().await {
-        let (idx, doc_result) = res.map_err(|e| AppError::from(DocStoreError::BuildFailed(e.to_string())))?;
-        documents[idx] = doc_result.map_err(AppError::from)?;
-    }
+    // One batch read for every result's document.
+    let documents = state.store.get_documents(ns, &doc_ids).await.map_err(|e| AppError::from(e).with_ns(ns))?;
 
     // Drop candidates whose document no longer exists (orphaned vector-index
     // entries): an ANN hit that doesn't resolve to a live document is filtered

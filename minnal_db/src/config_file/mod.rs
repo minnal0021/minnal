@@ -15,6 +15,7 @@
 
 mod engine;
 mod lifecycle;
+mod metrics;
 mod semantic_search;
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,7 @@ pub use engine::{
     ValueLogSection, WalSection,
 };
 pub use lifecycle::LifecycleSection;
+pub use metrics::MetricsSection;
 pub use semantic_search::{MaintenanceSection, SearchDefaultsSection, SemanticSearchSection, SupportedModel, VectorIndexSection};
 
 /// The tables the API server keeps in the same file, for a program that
@@ -110,6 +112,8 @@ pub struct ConfigFile {
     pub recovery: RecoverySection,
     /// `[lifecycle]`.
     pub lifecycle: LifecycleSection,
+    /// `[metrics]`.
+    pub metrics: MetricsSection,
     /// `[vector_index]`.
     pub vector_index: VectorIndexSection,
     /// `[semantic_search]`.
@@ -149,6 +153,7 @@ impl ConfigFile {
     fn validate(&self) -> Result<(), String> {
         self.validate_engine()?;
         self.lifecycle.validate()?;
+        self.metrics.validate()?;
         self.semantic_search.validate()
     }
 

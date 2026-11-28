@@ -256,7 +256,7 @@ fn ratio(num: u64, denom: u64) -> f64 {
 }
 
 /// Build the grouped metrics body (with derived ratios) from a raw snapshot.
-fn ops_metrics_body(m: &minnal_db::MetricsSnapshot) -> OpsMetricsBody {
+fn ops_metrics_body(m: &minnal_db::EngineMetricsSnapshot) -> OpsMetricsBody {
     OpsMetricsBody {
         reads: ReadMetrics {
             reads: m.reads,

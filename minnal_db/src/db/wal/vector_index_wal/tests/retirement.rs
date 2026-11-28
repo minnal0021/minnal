@@ -132,7 +132,7 @@ fn forgetting_a_namespace_releases_the_cut() {
 #[test]
 fn gc_deletes_only_segments_wholly_below_the_cut() {
     let dir = TempDir::new().unwrap();
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::new(EngineMetrics::default());
     let (wal, _) = VectorIndexWal::open(dir.path(), SMALL_SEGMENT, Arc::clone(&metrics)).unwrap();
     applied(&wal, NamespaceId::from_u64(1), 8); // segments 0, 1, 2
     assert!(!wal.has_deletable_segments().unwrap());

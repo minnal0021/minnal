@@ -3,9 +3,9 @@
 //! never by looking the key up on the write path.
 
 use super::*;
+use crate::metrics::EngineMetrics;
 use crate::namespace::NamespaceId;
 use crate::storage::lsm::tree::Displaced;
-use crate::support::metrics::Metrics;
 use std::collections::HashMap;
 
 fn open_store(dir: &TempDir, num_buckets: usize, segment_size: u64) -> KVStore {
@@ -102,7 +102,7 @@ fn the_counters_always_match_an_exact_recount() {
 fn writes_to_an_unindexed_namespace_look_nothing_up() {
     let dir = TempDir::new().unwrap();
     let store = open_store(&dir, 1, crate::defaults::value_log::SEGMENT_SIZE_BYTES);
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::new(EngineMetrics::default());
     store.set_metrics(Arc::clone(&metrics));
     let rec = |v: &[u8]| crate::storage::value_log::ValueRecordHeader::record_len(1, v.len());
     let (a, b, c) = (vec![1u8; 100], vec![2u8; 200], vec![3u8; 300]);

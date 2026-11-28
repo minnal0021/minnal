@@ -32,7 +32,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use thiserror::Error;
 
-use crate::support::metrics::Metrics;
+use crate::metrics::EngineMetrics;
 
 mod batch_read;
 mod compaction;
@@ -485,7 +485,7 @@ pub(crate) struct LSMTree {
     /// Engine-wide operational counters, shared from `Database` via
     /// [`set_metrics`](Self::set_metrics). `None` until set (e.g. a standalone
     /// tree in tests), in which case metric updates are no-ops.
-    metrics: OnceLock<Arc<Metrics>>,
+    metrics: OnceLock<Arc<EngineMetrics>>,
     /// Told which records each L0→L1 merge stopped referencing. Unset for a
     /// standalone tree.
     displaced_sink: OnceLock<Arc<dyn DisplacedSink>>,
@@ -538,7 +538,7 @@ impl LSMTree {
     }
 
     /// Attach the engine-wide operational counters (called once by `KVStore`).
-    pub(crate) fn set_metrics(&self, metrics: Arc<Metrics>) {
+    pub(crate) fn set_metrics(&self, metrics: Arc<EngineMetrics>) {
         let _ = self.metrics.set(metrics);
     }
 
@@ -550,7 +550,7 @@ impl LSMTree {
 
     /// The operational counters, if attached. `None` for a standalone tree.
     #[inline]
-    fn metrics(&self) -> Option<&Metrics> {
+    fn metrics(&self) -> Option<&EngineMetrics> {
         self.metrics.get().map(|m| m.as_ref())
     }
 

@@ -19,7 +19,7 @@ fn header_bytes(segment_id: u64) -> [u8; SEGMENT_HEADER_LEN as usize] {
 type Row = (u64, u64, u64, Vec<u8>, Option<Vec<u8>>);
 
 fn open_at(dir: &Path, segment_size: u32) -> (VectorIndexWal, OpenReport) {
-    VectorIndexWal::open(dir, segment_size, Arc::new(Metrics::default())).unwrap()
+    VectorIndexWal::open(dir, segment_size, Arc::new(EngineMetrics::default())).unwrap()
 }
 
 fn rows_from(wal: &VectorIndexWal, start: u64) -> Vec<Row> {
@@ -79,7 +79,7 @@ fn corruption(r: Result<(VectorIndexWal, OpenReport)>) -> String {
 }
 
 fn reopen(dir: &Path, segment_size: u32) -> Result<(VectorIndexWal, OpenReport)> {
-    VectorIndexWal::open(dir, segment_size, Arc::new(Metrics::default()))
+    VectorIndexWal::open(dir, segment_size, Arc::new(EngineMetrics::default()))
 }
 
 /// Frame length of the records `append_n` writes.

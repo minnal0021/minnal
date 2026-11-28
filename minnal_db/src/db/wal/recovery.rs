@@ -61,8 +61,8 @@ impl Database {
             Ok(())
         })?;
 
-        crate::support::metrics::Metrics::add(&self.metrics.vector_wal_records_replayed, replayed);
-        crate::support::metrics::Metrics::add(&self.metrics.vector_wal_records_skipped, skipped);
+        crate::metrics::EngineMetrics::add(&self.metrics.vector_wal_records_replayed, replayed);
+        crate::metrics::EngineMetrics::add(&self.metrics.vector_wal_records_skipped, skipped);
         if replayed + skipped > 0 || !failed.is_empty() {
             info!(
                 "[RECOVERY] vector index WAL: replayed {replayed} record(s), skipped {skipped} of dropped namespaces, {} failed",

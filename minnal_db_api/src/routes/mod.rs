@@ -1,6 +1,7 @@
 //! The REST API: every route and the handler module it goes to.
 
 pub mod admin_indices;
+pub mod admin_metrics;
 pub mod admin_storage;
 pub mod admin_stores;
 pub mod docs;
@@ -61,6 +62,9 @@ pub fn router() -> Router<AppState> {
         .route("/admin/storage/ops-metrics/by-namespace", get(admin_storage::ops_metrics_by_namespace))
         .route("/admin/storage/stores/{ns}/ops-metrics", get(admin_storage::ops_metrics_ns))
         .route("/admin/storage/wal", get(admin_storage::wal))
+        // ── Metrics history (rates and latencies from system_metrics) ────────
+        .route("/admin/metrics/history", get(admin_metrics::engine_history))
+        .route("/admin/metrics/stores/{ns}/history", get(admin_metrics::store_history))
         .route("/admin/storage/vector-index-wal", get(admin_storage::vector_index_wal))
         .route("/admin/storage/lsm", get(admin_storage::lsm))
         .route("/admin/storage/value-log", get(admin_storage::value_log))

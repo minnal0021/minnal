@@ -65,7 +65,7 @@ fn test_sparse_index_hint_is_valid_and_engaged() -> Result<()> {
 fn test_sparse_index_stale_hint_falls_back_correctly() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let lsm = LSMTree::open(temp_dir.path(), test_lsm_config())?;
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::new(EngineMetrics::default());
     lsm.set_metrics(Arc::clone(&metrics));
     let n: u128 = 2000;
     for i in 0..n {
@@ -345,7 +345,7 @@ fn test_read_shortcuts_agree_with_brute_force_resolution() -> Result<()> {
 
     // Shared across every tree so the end-of-test check can prove each
     // shortcut actually fired — a guard that never exercises them proves nothing.
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::new(EngineMetrics::default());
     for seed in 0..16u64 {
         let temp_dir = TempDir::new()?;
         let mut lsm = LSMTree::open(temp_dir.path(), test_lsm_config())?;
@@ -408,7 +408,7 @@ fn test_read_shortcuts_agree_with_brute_force_resolution() -> Result<()> {
 fn a_miss_on_an_empty_l1_never_reads_the_file() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let lsm = LSMTree::open(temp_dir.path(), test_lsm_config())?;
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::new(EngineMetrics::default());
     lsm.set_metrics(Arc::clone(&metrics));
     let probes = |lsm: &LSMTree| -> Result<u64> {
         for i in 0..20 {

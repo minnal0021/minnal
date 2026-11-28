@@ -208,7 +208,7 @@ pub struct Database {
     // WAL-GC counters plus a fold of every dropped namespace's final totals.
     // Per-namespace counters live on each KVStore's own Metrics instance; the
     // engine-wide view (`metrics_snapshot`) sums those with this global one.
-    pub(crate) metrics: Arc<crate::support::metrics::Metrics>,
+    pub(crate) metrics: Arc<crate::metrics::EngineMetrics>,
 
     /// Test-only: leave the system catalog unflushed after a change, so a
     /// crash finds its records in the WAL only.

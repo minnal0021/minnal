@@ -70,44 +70,47 @@ impl DocStore {
         overrides: &SearchSpec,
         pagination: Pagination,
     ) -> Result<Page<crate::semantic_search::index::vector_index::QueryResult>, DocStoreError> {
-        if self.semantic_ctx.is_none() {
-            return Err(DocStoreError::EmbeddingFailed("semantic search not configured on this store".into()));
-        }
-        let schema = self.load_schema(namespace)?;
-        if !schema.semantic_search_enabled {
-            return Err(DocStoreError::SemanticSearchNotEnabled {
-                namespace: namespace.to_string(),
-            });
-        }
-        let ns = self
-            .namespace_semantics(namespace, schema.ns_id, &self.schemas.vector_settings(namespace)?.0, overrides)
+        self.timed(namespace, crate::metrics::Operation::Search, async {
+            if self.semantic_ctx.is_none() {
+                return Err(DocStoreError::EmbeddingFailed("semantic search not configured on this store".into()));
+            }
+            let schema = self.load_schema(namespace)?;
+            if !schema.semantic_search_enabled {
+                return Err(DocStoreError::SemanticSearchNotEnabled {
+                    namespace: namespace.to_string(),
+                });
+            }
+            let ns = self
+                .namespace_semantics(namespace, schema.ns_id, &self.schemas.vector_settings(namespace)?.0, overrides)
+                .await?;
+
+            debug!("semantic search namespace='{}' top_k={}", namespace, ns.config.top_k_results);
+            let (query_dense, query_sparse) = ns.query_embeddings(&self.db, query_text).await?;
+
+            let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
+                .await
+                .map_err(|e| DocStoreError::EmbeddingFailed(e.to_string()))?;
+
+            // Search under the routing epoch: a split cannot delete a posting's old
+            // keys while this search may still be scanning by the routing before it.
+            let _epoch = ns.partition.read_epoch().await;
+            let partition = ns.partition.snapshot();
+            let all = crate::semantic_search::service::search(
+                &ns.config,
+                namespace,
+                &*partition,
+                &query_sparse,
+                &query_dense,
+                &db_store,
+                None::<fn(&[u8]) -> bool>,
+                None,
+            )
             .await?;
 
-        debug!("semantic search namespace='{}' top_k={}", namespace, ns.config.top_k_results);
-        let (query_dense, query_sparse) = ns.query_embeddings(&self.db, query_text).await?;
-
-        let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
-            .await
-            .map_err(|e| DocStoreError::EmbeddingFailed(e.to_string()))?;
-
-        // Search under the routing epoch: a split cannot delete a posting's old
-        // keys while this search may still be scanning by the routing before it.
-        let _epoch = ns.partition.read_epoch().await;
-        let partition = ns.partition.snapshot();
-        let all = crate::semantic_search::service::search(
-            &ns.config,
-            namespace,
-            &*partition,
-            &query_sparse,
-            &query_dense,
-            &db_store,
-            None::<fn(&[u8]) -> bool>,
-            None,
-        )
-        .await?;
-
-        debug!("semantic search namespace='{}' returned {} results", namespace, all.len());
-        Ok(Page::from_vec(all, pagination))
+            debug!("semantic search namespace='{}' returned {} results", namespace, all.len());
+            Ok(Page::from_vec(all, pagination))
+        })
+        .await
     }
 
     /// Run an approximate nearest-neighbour semantic search restricted to documents
@@ -134,61 +137,64 @@ impl DocStore {
         overrides: &SearchSpec,
         pagination: Pagination,
     ) -> Result<Page<crate::semantic_search::index::vector_index::QueryResult>, DocStoreError> {
-        // Refuse before evaluating the predicate: a store without semantic
-        // search cannot answer, however cheap or costly the predicate is.
-        if self.semantic_ctx.is_none() {
-            return Err(DocStoreError::EmbeddingFailed("semantic search not configured on this store".into()));
-        }
-        let schema = self.load_schema(namespace)?;
-        if !schema.semantic_search_enabled {
-            return Err(DocStoreError::SemanticSearchNotEnabled {
-                namespace: namespace.to_string(),
-            });
-        }
-        // Validate overrides before evaluating the predicate, too.
-        let ns = self
-            .namespace_semantics(namespace, schema.ns_id, &self.schemas.vector_settings(namespace)?.0, overrides)
+        self.timed(namespace, crate::metrics::Operation::FilteredSearch, async {
+            // Refuse before evaluating the predicate: a store without semantic
+            // search cannot answer, however cheap or costly the predicate is.
+            if self.semantic_ctx.is_none() {
+                return Err(DocStoreError::EmbeddingFailed("semantic search not configured on this store".into()));
+            }
+            let schema = self.load_schema(namespace)?;
+            if !schema.semantic_search_enabled {
+                return Err(DocStoreError::SemanticSearchNotEnabled {
+                    namespace: namespace.to_string(),
+                });
+            }
+            // Validate overrides before evaluating the predicate, too.
+            let ns = self
+                .namespace_semantics(namespace, schema.ns_id, &self.schemas.vector_settings(namespace)?.0, overrides)
+                .await?;
+
+            // Phase 1: evaluate the predicate into a test on document keys. Pass 1
+            // applies it to every chunk it scans, before scoring, so the predicate
+            // filters candidates ahead of top-k selection (a pre-filter: a selective
+            // predicate still gets its top k). The matches stay a row bitmap unless
+            // they are few (`db::indexing::row_filter`): they are never all turned
+            // into keys. A degraded predicate index means the candidate set itself
+            // is short, so the ANN results are filtered against an incomplete
+            // allow-list. That has to reach the caller just as it does for a plain
+            // query.
+            let schema_ns_id = schema.ns_id.ok_or_else(|| DocStoreError::MissingNsId {
+                namespace: namespace.to_owned(),
+            })?;
+            let (filter, outcome) = self.db.query_filter(schema_ns_id, predicate.to_owned()).await?;
+            let degraded_fields = self.degraded_field_names(schema_ns_id, &outcome);
+
+            // Phase 2: ANN search with the filter closure.
+            let (query_dense, query_sparse) = ns.query_embeddings(&self.db, query_text).await?;
+
+            let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
+                .await
+                .map_err(|e| DocStoreError::EmbeddingFailed(e.to_string()))?;
+
+            // Search under the routing epoch: a split cannot delete a posting's old
+            // keys while this search may still be scanning by the routing before it.
+            let _epoch = ns.partition.read_epoch().await;
+            let partition = ns.partition.snapshot();
+            let all = crate::semantic_search::service::search(
+                &ns.config,
+                namespace,
+                &*partition,
+                &query_sparse,
+                &query_dense,
+                &db_store,
+                Some(move |id: &[u8]| filter.contains(id)),
+                None,
+            )
             .await?;
 
-        // Phase 1: evaluate the predicate into a test on document keys. Pass 1
-        // applies it to every chunk it scans, before scoring, so the predicate
-        // filters candidates ahead of top-k selection (a pre-filter: a selective
-        // predicate still gets its top k). The matches stay a row bitmap unless
-        // they are few (`db::indexing::row_filter`): they are never all turned
-        // into keys. A degraded predicate index means the candidate set itself
-        // is short, so the ANN results are filtered against an incomplete
-        // allow-list. That has to reach the caller just as it does for a plain
-        // query.
-        let schema_ns_id = schema.ns_id.ok_or_else(|| DocStoreError::MissingNsId {
-            namespace: namespace.to_owned(),
-        })?;
-        let (filter, outcome) = self.db.query_filter(schema_ns_id, predicate.to_owned()).await?;
-        let degraded_fields = self.degraded_field_names(schema_ns_id, &outcome);
-
-        // Phase 2: ANN search with the filter closure.
-        let (query_dense, query_sparse) = ns.query_embeddings(&self.db, query_text).await?;
-
-        let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
-            .await
-            .map_err(|e| DocStoreError::EmbeddingFailed(e.to_string()))?;
-
-        // Search under the routing epoch: a split cannot delete a posting's old
-        // keys while this search may still be scanning by the routing before it.
-        let _epoch = ns.partition.read_epoch().await;
-        let partition = ns.partition.snapshot();
-        let all = crate::semantic_search::service::search(
-            &ns.config,
-            namespace,
-            &*partition,
-            &query_sparse,
-            &query_dense,
-            &db_store,
-            Some(move |id: &[u8]| filter.contains(id)),
-            None,
-        )
-        .await?;
-
-        Ok(Page::from_vec(all, pagination).with_degraded_fields(degraded_fields))
+            Ok(Page::from_vec(all, pagination).with_degraded_fields(degraded_fields))
+        })
+        .await
     }
 
     /// Return documents whose IDs fall in `[start, end)`, one cursor page at a time.
@@ -205,24 +211,27 @@ impl DocStore {
         cursor: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<CursorPage<(DocId, serde_json::Value)>, DocStoreError> {
-        let schema = self.load_schema(namespace)?;
-        let ns = self.store_ns(namespace).await?;
+        self.timed(namespace, crate::metrics::Operation::Scan, async {
+            let schema = self.load_schema(namespace)?;
+            let ns = self.store_ns(namespace).await?;
 
-        let start_bytes = start.to_bytes();
-        let end_bytes = end.map(|e| e.to_bytes());
-        let scan_start = clamp_cursor(cursor, start_bytes);
-        let (pairs, next_cursor) = ns.scan(Some(scan_start), end_bytes, limit).await?;
+            let start_bytes = start.to_bytes();
+            let end_bytes = end.map(|e| e.to_bytes());
+            let scan_start = clamp_cursor(cursor, start_bytes);
+            let (pairs, next_cursor) = ns.scan(Some(scan_start), end_bytes, limit).await?;
 
-        let results = pairs
-            .into_iter()
-            .map(|(k, v)| -> Result<_, DocStoreError> {
-                let id = DocId::from_bytes(&k, schema.key_type)?;
-                let doc = serde_json::from_slice(&v).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
-                Ok((id, doc))
-            })
-            .collect::<Result<_, _>>()?;
+            let results = pairs
+                .into_iter()
+                .map(|(k, v)| -> Result<_, DocStoreError> {
+                    let id = DocId::from_bytes(&k, schema.key_type)?;
+                    let doc = serde_json::from_slice(&v).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
+                    Ok((id, doc))
+                })
+                .collect::<Result<_, _>>()?;
 
-        Ok(CursorPage::new(results, next_cursor))
+            Ok(CursorPage::new(results, next_cursor))
+        })
+        .await
     }
 
     /// Return documents whose binary key starts with `prefix`, one cursor page at a time.
@@ -245,22 +254,25 @@ impl DocStore {
         cursor: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<CursorPage<(DocId, serde_json::Value)>, DocStoreError> {
-        let schema = self.load_schema(namespace)?;
-        let end_bytes = prefix_upper_bound(&prefix);
-        let scan_start = clamp_cursor(cursor, prefix);
-        let ns = self.store_ns(namespace).await?;
-        let (pairs, next_cursor) = ns.scan(Some(scan_start), end_bytes, limit).await?;
+        self.timed(namespace, crate::metrics::Operation::Scan, async {
+            let schema = self.load_schema(namespace)?;
+            let end_bytes = prefix_upper_bound(&prefix);
+            let scan_start = clamp_cursor(cursor, prefix);
+            let ns = self.store_ns(namespace).await?;
+            let (pairs, next_cursor) = ns.scan(Some(scan_start), end_bytes, limit).await?;
 
-        let results = pairs
-            .into_iter()
-            .map(|(k, v)| -> Result<_, DocStoreError> {
-                let id = DocId::from_bytes(&k, schema.key_type)?;
-                let doc = serde_json::from_slice(&v).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
-                Ok((id, doc))
-            })
-            .collect::<Result<_, _>>()?;
+            let results = pairs
+                .into_iter()
+                .map(|(k, v)| -> Result<_, DocStoreError> {
+                    let id = DocId::from_bytes(&k, schema.key_type)?;
+                    let doc = serde_json::from_slice(&v).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
+                    Ok((id, doc))
+                })
+                .collect::<Result<_, _>>()?;
 
-        Ok(CursorPage::new(results, next_cursor))
+            Ok(CursorPage::new(results, next_cursor))
+        })
+        .await
     }
 
     /// Query documents using an index predicate.
@@ -296,36 +308,39 @@ impl DocStore {
         ns_id: NamespaceId,
         key_type: KeyType,
     ) -> Result<Page<(DocId, serde_json::Value)>, DocStoreError> {
-        // Use the paginated variant so only the page window of keys is resolved
-        // from the bitmap, not the full result set.
-        let outcome = self
-            .db
-            .query_index_paginated(ns_id, predicate.to_owned(), pagination.offset(), pagination.page_size)
-            .await?;
+        self.timed(namespace, crate::metrics::Operation::Query, async {
+            // Use the paginated variant so only the page window of keys is resolved
+            // from the bitmap, not the full result set.
+            let outcome = self
+                .db
+                .query_index_paginated(ns_id, predicate.to_owned(), pagination.offset(), pagination.page_size)
+                .await?;
 
-        // Resolve degraded field ids to names for the caller — the engine speaks
-        // in `FieldId`, but every doc-store surface above here speaks in field
-        // names, and an operator reading a response needs the name.
-        let degraded_fields = self.degraded_field_names(ns_id, &outcome);
-        let total = outcome.total;
+            // Resolve degraded field ids to names for the caller — the engine speaks
+            // in `FieldId`, but every doc-store surface above here speaks in field
+            // names, and an operator reading a response needs the name.
+            let degraded_fields = self.degraded_field_names(ns_id, &outcome);
+            let total = outcome.total;
 
-        if total == 0 {
-            return Ok(Page::from_slice(vec![], pagination, 0).with_degraded_fields(degraded_fields));
-        }
-
-        let page_keys = outcome.keys;
-        let ns = self.store_ns(namespace).await?;
-        let values = ns.get_multiple(page_keys.clone()).await?;
-        let mut results = Vec::with_capacity(page_keys.len());
-        for (key_bytes, value_opt) in page_keys.into_iter().zip(values) {
-            if let Some(bytes) = value_opt {
-                let id = DocId::from_bytes(&key_bytes, key_type)?;
-                let doc = serde_json::from_slice(&bytes).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
-                results.push((id, doc));
+            if total == 0 {
+                return Ok(Page::from_slice(vec![], pagination, 0).with_degraded_fields(degraded_fields));
             }
-        }
 
-        Ok(Page::from_slice(results, pagination, total).with_degraded_fields(degraded_fields))
+            let page_keys = outcome.keys;
+            let ns = self.store_ns(namespace).await?;
+            let values = ns.get_multiple(page_keys.clone()).await?;
+            let mut results = Vec::with_capacity(page_keys.len());
+            for (key_bytes, value_opt) in page_keys.into_iter().zip(values) {
+                if let Some(bytes) = value_opt {
+                    let id = DocId::from_bytes(&key_bytes, key_type)?;
+                    let doc = serde_json::from_slice(&bytes).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
+                    results.push((id, doc));
+                }
+            }
+
+            Ok(Page::from_slice(results, pagination, total).with_degraded_fields(degraded_fields))
+        })
+        .await
     }
 
     /// The fields a query's results may be incomplete for, by name: those with

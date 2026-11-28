@@ -20,7 +20,7 @@ impl KVStore {
             return;
         }
         if let Some(m) = self.metrics() {
-            Metrics::add(&m.index_changes_queued, follow_up.fields.len() as u64);
+            EngineMetrics::add(&m.index_changes_queued, follow_up.fields.len() as u64);
         }
         let wake = self.index_apply_wake.read().clone();
         let Some(wake) = wake else {
@@ -126,13 +126,13 @@ impl KVStore {
         {
             let counter = match applier {
                 Applier::Worker => {
-                    Metrics::bump(&m.index_apply_batches);
+                    EngineMetrics::bump(&m.index_apply_batches);
                     &m.index_changes_applied_by_worker
                 }
                 Applier::Writer => &m.index_changes_applied_by_writers,
                 Applier::Barrier => &m.index_changes_applied_by_barriers,
             };
-            Metrics::add(counter, count as u64);
+            EngineMetrics::add(counter, count as u64);
         }
         if rejected.is_empty() {
             return;

@@ -292,6 +292,29 @@ pub async fn for_each_queue_entry(db: &AsyncDb, namespace: Option<&str>, mut vis
     Ok(())
 }
 
+/// How many entries each namespace has in the embedding queue, for the
+/// metrics recorder. Reads keys only, a page at a time: the values are the
+/// documents' texts.
+pub async fn queue_depths(db: &AsyncDb) -> Result<std::collections::BTreeMap<String, u64>, crate::KVError> {
+    let queue_ns = db.namespace(PENDING_VEC_INDEX_NS.to_string()).await?;
+    let mut depths: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut cursor = Some(Vec::new());
+    while let Some(start) = cursor {
+        let (keys, next) = queue_ns.key_page(Some(start), None, crate::kv_store::KEY_PAGE).await?;
+        for key in &keys {
+            let Some((namespace, _)) = decode_queue_key(key) else { continue };
+            match depths.get_mut(namespace) {
+                Some(n) => *n += 1,
+                None => {
+                    depths.insert(namespace.to_owned(), 1);
+                }
+            }
+        }
+        cursor = next;
+    }
+    Ok(depths)
+}
+
 /// Whether `namespace` has any entry in the embedding queue. Reads one key.
 pub async fn has_queue_entries(db: &AsyncDb, namespace: &str) -> Result<bool, crate::KVError> {
     let queue_ns = db.namespace(PENDING_VEC_INDEX_NS.to_string()).await?;

@@ -63,7 +63,7 @@ impl Database {
         let fail_log_dir = config.fail_log_dir.clone().unwrap_or_else(|| db_path.join("fail_logs"));
 
         // The engine-wide counters, shared with the vector index WAL.
-        let metrics = Arc::new(crate::support::metrics::Metrics::default());
+        let metrics = Arc::new(crate::metrics::EngineMetrics::default());
         let vector_index_wal = Arc::new(Self::open_vector_index_wal(db_path, &metrics)?);
 
         // One write-buffer budget for every field index of this database.

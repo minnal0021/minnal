@@ -341,7 +341,7 @@ impl DocStore {
 
         // Clear the in-memory corruption counters so a dropped index stops
         // showing up in /admin/indices/vector/corruption-metrics.
-        crate::semantic_search::metrics::reset(namespace);
+        crate::metrics::vector_corruption::reset(namespace);
         if let Some(ctx) = &self.semantic_ctx {
             ctx.evict(namespace);
         }

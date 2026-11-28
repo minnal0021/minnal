@@ -26,7 +26,9 @@ use crate::semantic_search::service::SemanticSearchConfig;
 ///   on write) and partition maintenance, against the embedding service in
 ///   the semantic-search context (default: `http://localhost:8001`);
 /// - the lifecycle governor, which runs every store's create, drop and index
-///   job in the background, supervised, and resumes whatever a crash left.
+///   job in the background, supervised, and resumes whatever a crash left;
+/// - the metrics recorder, which samples the engine and every store into the
+///   `system_metrics` history (see [`crate::metrics`]).
 ///
 /// Call [`DocStore::shutdown`] for a clean stop.
 pub struct DocStoreBuilder {
@@ -34,6 +36,7 @@ pub struct DocStoreBuilder {
     db_config: DbConfig,
     lifecycle: LifecycleConfig,
     audit_retention: Duration,
+    metrics: crate::metrics::MetricsConfig,
     #[cfg(feature = "semantic-search")]
     semantic_search: SemanticSearchContext,
     #[cfg(feature = "semantic-search")]
@@ -51,6 +54,7 @@ impl DocStoreBuilder {
             db_config: DbConfig::default(),
             lifecycle: LifecycleConfig::default(),
             audit_retention: crate::defaults::lifecycle::AUDIT_RETENTION,
+            metrics: crate::metrics::MetricsConfig::default(),
             #[cfg(feature = "semantic-search")]
             semantic_search: SemanticSearchContext::new(SemanticSearchConfig::default()),
             #[cfg(feature = "semantic-search")]
@@ -82,6 +86,14 @@ impl DocStoreBuilder {
         self
     }
 
+    /// How often the metrics recorder samples and how long its history is
+    /// kept. Default: [`MetricsConfig::default`](crate::metrics::MetricsConfig)
+    /// (every 10 s, kept 24 hours).
+    pub fn metrics(mut self, config: crate::metrics::MetricsConfig) -> Self {
+        self.metrics = config;
+        self
+    }
+
     /// The semantic-search context: the embedding service, the models
     /// allowed, the index defaults and the maintenance threads. Default: the
     /// built-in service settings, any model.
@@ -107,7 +119,8 @@ impl DocStoreBuilder {
         let builder = self
             .db_config(file.db_config())
             .lifecycle(file.lifecycle_config())
-            .audit_retention(file.audit_retention());
+            .audit_retention(file.audit_retention())
+            .metrics(file.metrics_config());
         #[cfg(feature = "semantic-search")]
         let builder = builder
             .vector_index_config(file.vector_index_config())
@@ -152,6 +165,13 @@ impl DocStoreBuilder {
         let schemas = Arc::new(SchemaStore::open(&db).await?);
         let maintenance = Arc::new(MaintenanceStore::open(&db).await?);
         let audit = Arc::new(AuditLog::open(&db, self.audit_retention).await?);
+        let metrics_ns = db
+            .namespace_with_ttl(
+                crate::metrics::METRICS_NAMESPACE.to_owned(),
+                self.metrics.retention,
+                super::metrics::METRICS_MAX_DELETES_PER_RUN,
+            )
+            .await?;
 
         #[cfg(feature = "semantic-search")]
         let semantic_ctx = Arc::new(self.semantic_search);
@@ -176,6 +196,11 @@ impl DocStoreBuilder {
             #[cfg(feature = "semantic-search")]
             in_flight: Arc::default(),
             governor: std::sync::OnceLock::new(),
+            operations: Arc::default(),
+            started_at_ms: crate::support::now_ms(),
+            metrics_config: self.metrics,
+            metrics_ns,
+            recorder: parking_lot::Mutex::new(None),
             #[cfg(test)]
             lifecycle_faults: parking_lot::Mutex::default(),
         };
@@ -258,6 +283,10 @@ impl DocStoreBuilder {
         store
             .governor
             .get_or_init(|| Governor::start(Arc::downgrade(&store), Arc::clone(&store.jobs), self.lifecycle));
+        *store.recorder.lock() = Some(crate::metrics::recorder::MetricsRecorder::start(
+            Arc::downgrade(&store),
+            self.metrics.sample_interval,
+        ));
         info!("doc store ready");
         Ok(store)
     }

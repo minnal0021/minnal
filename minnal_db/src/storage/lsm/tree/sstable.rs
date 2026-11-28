@@ -308,7 +308,7 @@ impl LSMTree {
         let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let hint_rejected = start_offset != 0 && !Self::valid_scan_start(file, start_offset, file_len, key);
         if hint_rejected && let Some(m) = self.metrics() {
-            Metrics::bump(&m.sparse_hint_rejects);
+            EngineMetrics::bump(&m.sparse_hint_rejects);
         }
         let offset = if start_offset != 0 && !hint_rejected {
             start_offset

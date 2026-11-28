@@ -47,6 +47,7 @@ pub mod key;
 mod kv;
 mod lifecycle;
 mod lifecycle_locks;
+mod metrics;
 mod open;
 pub mod pagination;
 mod query;
@@ -61,6 +62,7 @@ pub use self::diagnostics::RowMapStats;
 pub(crate) use self::in_flight::{InFlightWrite, InFlightWrites};
 pub use self::indexing::progress::FieldBuildProgress;
 pub(crate) use self::lifecycle_locks::LifecycleLocks;
+pub use self::metrics::MetricsHistory;
 pub use self::open::DocStoreBuilder;
 #[cfg(feature = "semantic-search")]
 pub use self::vector::VectorReindexOutcome;
@@ -151,6 +153,18 @@ pub struct DocStore {
     /// The lifecycle governor, started by [`DocStoreBuilder::open`] once the
     /// store is whole (set right after the store is put in its `Arc`).
     governor: std::sync::OnceLock<crate::namespace_lifecycle::Governor>,
+    /// Every store's operation counts, errors and latencies.
+    operations: Arc<crate::metrics::OperationRegistry>,
+    /// When the store opened (Unix epoch milliseconds): the run every metrics
+    /// sample of this process belongs to.
+    started_at_ms: u64,
+    /// How the metrics history is recorded.
+    metrics_config: crate::metrics::MetricsConfig,
+    /// The TTL namespace the metrics history is kept in.
+    metrics_ns: AsyncNamespace,
+    /// The metrics recorder, started by [`DocStoreBuilder::open`] and stopped
+    /// first by [`shutdown`](Self::shutdown).
+    recorder: parking_lot::Mutex<Option<crate::metrics::recorder::MetricsRecorder>>,
     /// Test hook: failures to inject into a store's lifecycle tasks, per store
     /// (`(failures left, panic instead of an error)`).
     #[cfg(test)]
@@ -187,6 +201,7 @@ impl DocStore {
             db: Arc::clone(&self.db),
             schemas: Arc::clone(&self.schemas),
             in_flight: Arc::clone(&self.in_flight),
+            operations: Arc::clone(&self.operations),
         })
     }
 
@@ -216,7 +231,8 @@ impl DocStore {
 
     /// Gracefully shut down the store.
     ///
-    /// Stops the vector-index worker, then signals all background DB workers
+    /// Stops the metrics recorder, the lifecycle governor and the vector-index
+    /// worker, then signals all background DB workers
     /// (GC, WAL GC, LSM compaction, index checkpoint, TTL) to stop and waits
     /// for each to exit cleanly.  Finally flushes all in-memory state to disk.
     ///
@@ -224,8 +240,12 @@ impl DocStore {
     /// avoid losing buffered writes or leaving the tokio runtime hanging on
     /// background tasks.
     pub async fn shutdown(&self) -> Result<(), DocStoreError> {
-        // First, and waited for: no lifecycle task runs on while the engine
-        // shuts down. A task cut short is finished at the next open.
+        let recorder = self.recorder.lock().take();
+        if let Some(recorder) = recorder {
+            recorder.stop().await;
+        }
+        // Then, waited for: no lifecycle task runs on while the engine shuts
+        // down. A task cut short is finished at the next open.
         if let Some(governor) = self.governor.get() {
             governor.stop().await;
         }
