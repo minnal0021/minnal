@@ -187,6 +187,9 @@ fn build_report<'a>(cfg: &DocStoreApiConfig, raw: Option<&'a toml::Table>) -> Re
     r.add("lifecycle", "restart_backoff_ms", l.restart_backoff_ms);
     r.add("lifecycle", "audit_retention_days", l.audit_retention_days);
 
+    r.add("metrics", "sample_interval_secs", f.metrics.sample_interval_secs);
+    r.add("metrics", "retention_hours", f.metrics.retention_hours);
+
     let ss = &f.semantic_search;
     r.add("semantic_search", "embedding_service_url", &ss.embedding_service_url);
     let models = if ss.supported_models.is_empty() {

@@ -198,7 +198,7 @@ impl LSMTree {
         };
         let (read, rejected) = self.scan_sorted_candidates(&level1_file, file_size, &wanted, |a| fold(pending, a))?;
         if rejected && let Some(m) = self.metrics() {
-            Metrics::bump(&m.sparse_hint_rejects);
+            EngineMetrics::bump(&m.sparse_hint_rejects);
         }
         Ok(bytes_read + read)
     }

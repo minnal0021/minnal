@@ -178,6 +178,16 @@ pub mod lifecycle {
     pub const AUDIT_RETENTION: Duration = Duration::from_secs(30 * 86_400);
 }
 
+/// `[metrics]`: the metrics history the recorder keeps in `system_metrics`.
+pub mod metrics {
+    use std::time::Duration;
+
+    /// `sample_interval_secs`: how often a sample of every scope is taken.
+    pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+    /// `retention_hours`: how long a sample is kept (24 hours).
+    pub const RETENTION: Duration = Duration::from_secs(24 * 3600);
+}
+
 /// `[vector_index]`: the background worker that embeds documents and writes
 /// their vectors.
 pub mod vector_index {

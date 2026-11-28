@@ -254,9 +254,9 @@ impl LSMTree {
         }
 
         if let Some(m) = self.metrics() {
-            Metrics::bump(&m.l0_l1_compactions);
-            Metrics::add(&m.compaction_bytes_merged, bytes_merged);
-            Metrics::add(&m.compaction_duration_ms, compaction_started.elapsed().as_millis() as u64);
+            EngineMetrics::bump(&m.l0_l1_compactions);
+            EngineMetrics::add(&m.compaction_bytes_merged, bytes_merged);
+            EngineMetrics::add(&m.compaction_duration_ms, compaction_started.elapsed().as_millis() as u64);
         }
 
         Ok(())

@@ -35,7 +35,7 @@ fn gc_resolves_liveness_in_batches_not_per_record() {
         1024 * 1024, // small segments so they seal and become GC candidates
     )
     .unwrap();
-    store.set_metrics(Arc::new(crate::support::metrics::Metrics::default()));
+    store.set_metrics(Arc::new(crate::metrics::EngineMetrics::default()));
 
     // Four L0 files, each round overwriting the previous round's keys, so
     // the log fills with garbage exactly like an enqueue/delete queue.

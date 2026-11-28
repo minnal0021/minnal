@@ -23,12 +23,12 @@ impl LSMTree {
     /// to tell whether a write is newer than the delete.
     pub(crate) fn current_copy(&self, key: &[u8]) -> Result<Candidate> {
         if let Some(m) = self.metrics() {
-            Metrics::bump(&m.lookups);
+            EngineMetrics::bump(&m.lookups);
         }
 
         if let Some((value, version, tombstone)) = self.memtable.read().skip_list.entry(key) {
             if let Some(m) = self.metrics() {
-                Metrics::bump(&m.fast_path_hits);
+                EngineMetrics::bump(&m.fast_path_hits);
             }
             return Ok(Some(((!tombstone).then_some(value), version)));
         }
@@ -102,7 +102,7 @@ impl LSMTree {
                 && !bloom.contains(key)
             {
                 if let Some(m) = self.metrics() {
-                    Metrics::bump(&m.bloom_rejects);
+                    EngineMetrics::bump(&m.bloom_rejects);
                 }
                 return Ok(SsLookup::Missing);
             }
@@ -116,7 +116,7 @@ impl LSMTree {
         };
         let file = self.sstable_files[bucket as usize].read().clone();
         if let Some(m) = self.metrics() {
-            Metrics::bump(&m.l1_probes);
+            EngineMetrics::bump(&m.l1_probes);
         }
         self.lookup_in_sstable_file_from(&file, key, start_offset)
     }
@@ -134,14 +134,14 @@ impl LSMTree {
             let entry = &guard.entry;
             if !entry.may_contain(key) {
                 if let Some(m) = self.metrics() {
-                    Metrics::bump(&m.l0_bloom_rejects);
+                    EngineMetrics::bump(&m.l0_bloom_rejects);
                 }
                 continue;
             }
             if !probed {
                 probed = true;
                 if let Some(m) = self.metrics() {
-                    Metrics::bump(&m.l0_probes);
+                    EngineMetrics::bump(&m.l0_probes);
                 }
             }
             match self.lookup_in_sstable_file_path(entry.path.clone(), key, entry.scan_start(key))? {

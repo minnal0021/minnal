@@ -468,7 +468,7 @@ fn score_pass1_entry<'e>(
         Err(e) => {
             // Corrupt sparse entry: skip it, but make it visible so a degraded
             // index is distinguishable from "no semantic match".
-            crate::semantic_search::metrics::record_sparse_corrupt_skipped(namespace);
+            crate::metrics::vector_corruption::record_sparse_corrupt_skipped(namespace);
             warn!(
                 "skipping corrupt sparse vector entry: cluster_id={cluster_id} doc_id={} ({} bytes): {e}",
                 doc_id_hex(doc_id),
@@ -507,12 +507,12 @@ fn score_pass1_entry<'e>(
             }
         };
         let Some(estimators) = estimators else {
-            crate::semantic_search::metrics::record_sparse_corrupt_skipped(namespace);
+            crate::metrics::vector_corruption::record_sparse_corrupt_skipped(namespace);
             continue;
         };
         vi.copy_packed_into(words_buf);
         if estimators.first().is_some_and(|e| words_buf.len() < e.packed_words(dim)) {
-            crate::semantic_search::metrics::record_sparse_corrupt_skipped(namespace);
+            crate::metrics::vector_corruption::record_sparse_corrupt_skipped(namespace);
             continue;
         }
         let (addition_factor, scaling_factor) = (vi.addition_factor(), vi.scaling_factor());
@@ -546,7 +546,7 @@ fn score_pass2_entry(
         Err(e) => {
             // Corrupt dense entry: skip it, but log it so index corruption is
             // not mistaken for a candidate simply scoring poorly in pass 2.
-            crate::semantic_search::metrics::record_dense_corrupt_skipped(namespace);
+            crate::metrics::vector_corruption::record_dense_corrupt_skipped(namespace);
             warn!(
                 "skipping corrupt dense vector entry: doc_id={} ({} bytes): {e}",
                 doc_id_hex(doc_id),
@@ -579,7 +579,7 @@ fn score_pass2_entry(
         return None;
     }
     if vi.centre_id() != ZERO_CENTRE {
-        crate::semantic_search::metrics::record_dense_corrupt_skipped(namespace);
+        crate::metrics::vector_corruption::record_dense_corrupt_skipped(namespace);
         error!(
             "skipping dense vector entry not encoded against the zero centre: doc_id={} centre_id={}",
             doc_id_hex(doc_id),
@@ -2292,7 +2292,7 @@ mod tests {
         // Corruption counters are per-namespace and process-global; use a test-
         // unique namespace and compare deltas with `>=`.
         let ns = "corrupt_metrics_test_ns";
-        let before = crate::semantic_search::metrics::snapshot(ns);
+        let before = crate::metrics::vector_corruption::snapshot(ns);
         let results = search(
             &config,
             ns,
@@ -2305,7 +2305,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let after = crate::semantic_search::metrics::snapshot(ns);
+        let after = crate::metrics::vector_corruption::snapshot(ns);
 
         // The corrupt sparse and corrupt dense skips each bumped their counter.
         assert!(
@@ -2867,7 +2867,7 @@ mod tests {
         let stale = VectorIndex::new(1, QuantisationStyle::MultiBit { number_of_bits: 8 }, 0.1, 0.0, 0.01, vec![]);
         store.dense_data.insert(b"stale".to_vec(), VectorIndex::list_to_bytes(&[stale]));
 
-        let before = crate::semantic_search::metrics::snapshot(ns).dense_corrupt_skipped;
+        let before = crate::metrics::vector_corruption::snapshot(ns).dense_corrupt_skipped;
         let q = vec![1.0f32, 0.0, 0.0, 0.0];
         let results = search(
             &SemanticSearchConfig::default(),
@@ -2885,7 +2885,7 @@ mod tests {
         assert_eq!(ids, vec![b"good".as_slice()]);
         // Zero centre: the Pass-2 score is 1 − addition_factor, with no ⟨q, c⟩ term.
         assert!((results[0].dot_product - 0.9).abs() < 1e-5, "{results:?}");
-        assert_eq!(crate::semantic_search::metrics::snapshot(ns).dense_corrupt_skipped, before + 1);
+        assert_eq!(crate::metrics::vector_corruption::snapshot(ns).dense_corrupt_skipped, before + 1);
     }
 
     /// `index_embeddings` encodes the whole-document vector against the zero

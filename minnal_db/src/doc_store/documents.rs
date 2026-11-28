@@ -45,37 +45,40 @@ impl DocStore {
     /// the worker compares the entry with the document and embeds what the
     /// document holds.
     pub async fn put(&self, namespace: &str, id: DocId, doc: serde_json::Value) -> Result<(), DocStoreError> {
-        debug!("put namespace='{}' id={:?}", namespace, id);
-        let _write = self.enter_write(namespace)?;
-        let schema = self.load_schema(namespace)?;
-        check_id_type(namespace, id, &schema)?;
-        schema.validate_doc(&doc)?;
+        self.timed(namespace, crate::metrics::Operation::Put, async {
+            debug!("put namespace='{}' id={:?}", namespace, id);
+            let _write = self.enter_write(namespace)?;
+            let schema = self.load_schema(namespace)?;
+            check_id_type(namespace, id, &schema)?;
+            schema.validate_doc(&doc)?;
 
-        let key = id.to_bytes();
-        let value = serde_json::to_vec(&doc).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
+            let key = id.to_bytes();
+            let value = serde_json::to_vec(&doc).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
 
-        #[cfg(feature = "semantic-search")]
-        if self.notify.is_some() && schema.is_semantic_search_enabled() {
-            let text = build_embedding_text(&doc, &schema.embedding_fields);
-            let ns = self.store_ns(namespace).await?;
-            // The queue op first, then the document, as separate single ops
-            // (no cross-namespace atomicity needed: the worker checks the entry
-            // against the document once this write is no longer in progress).
-            let _writing = self.begin_vector_write(namespace, &key);
-            if text.is_empty() {
-                // No embedding text any more: drop the vectors, and any pending
-                // embed, of the document's older text.
-                self.clear_doc_vectors_if_any(namespace, &key).await?;
-            } else {
-                vector_kv::enqueue_embed(&self.db, namespace, &key, &text).await?;
+            #[cfg(feature = "semantic-search")]
+            if self.notify.is_some() && schema.is_semantic_search_enabled() {
+                let text = build_embedding_text(&doc, &schema.embedding_fields);
+                let ns = self.store_ns(namespace).await?;
+                // The queue op first, then the document, as separate single ops
+                // (no cross-namespace atomicity needed: the worker checks the entry
+                // against the document once this write is no longer in progress).
+                let _writing = self.begin_vector_write(namespace, &key);
+                if text.is_empty() {
+                    // No embedding text any more: drop the vectors, and any pending
+                    // embed, of the document's older text.
+                    self.clear_doc_vectors_if_any(namespace, &key).await?;
+                } else {
+                    vector_kv::enqueue_embed(&self.db, namespace, &key, &text).await?;
+                }
+                ns.put(key.clone(), value).await?;
+                return Ok(());
             }
-            ns.put(key.clone(), value).await?;
-            return Ok(());
-        }
 
-        let ns = self.store_ns(namespace).await?;
-        ns.put(key, value).await?;
-        Ok(())
+            let ns = self.store_ns(namespace).await?;
+            ns.put(key, value).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Store a document without writing to the WAL (bulk-load path).
@@ -86,32 +89,35 @@ impl DocStore {
     /// indexes what the store holds: the document if it survived the no-WAL
     /// write, nothing if it did not.
     pub async fn put_no_wal(&self, namespace: &str, id: DocId, doc: serde_json::Value) -> Result<(), DocStoreError> {
-        let _write = self.enter_write(namespace)?;
-        let schema = self.load_schema(namespace)?;
-        check_id_type(namespace, id, &schema)?;
-        schema.validate_doc(&doc)?;
+        self.timed(namespace, crate::metrics::Operation::Put, async {
+            let _write = self.enter_write(namespace)?;
+            let schema = self.load_schema(namespace)?;
+            check_id_type(namespace, id, &schema)?;
+            schema.validate_doc(&doc)?;
 
-        let key = id.to_bytes();
-        let value = serde_json::to_vec(&doc).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
+            let key = id.to_bytes();
+            let value = serde_json::to_vec(&doc).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
 
-        let ns = self.store_ns(namespace).await?;
+            let ns = self.store_ns(namespace).await?;
 
-        #[cfg(feature = "semantic-search")]
-        if self.notify.is_some() && schema.is_semantic_search_enabled() {
-            let text = build_embedding_text(&doc, &schema.embedding_fields);
-            // As in `put`: the queue op first, then the document.
-            let _writing = self.begin_vector_write(namespace, &key);
-            if text.is_empty() {
-                self.clear_doc_vectors_if_any(namespace, &key).await?;
-            } else {
-                vector_kv::enqueue_embed(&self.db, namespace, &key, &text).await?;
+            #[cfg(feature = "semantic-search")]
+            if self.notify.is_some() && schema.is_semantic_search_enabled() {
+                let text = build_embedding_text(&doc, &schema.embedding_fields);
+                // As in `put`: the queue op first, then the document.
+                let _writing = self.begin_vector_write(namespace, &key);
+                if text.is_empty() {
+                    self.clear_doc_vectors_if_any(namespace, &key).await?;
+                } else {
+                    vector_kv::enqueue_embed(&self.db, namespace, &key, &text).await?;
+                }
+                ns.put_no_wal(key, value).await?;
+                return Ok(());
             }
-            ns.put_no_wal(key, value).await?;
-            return Ok(());
-        }
 
-        ns.put_no_wal(key, value).await?;
-        Ok(())
+            ns.put_no_wal(key, value).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Delete a document by ID.  No-op if the document does not exist.
@@ -125,38 +131,61 @@ impl DocStore {
     /// a `Clear` tombstone, never an orphaned vector. The worker compares the
     /// tombstone with the document, finds it still there, and re-embeds it.
     pub async fn delete(&self, namespace: &str, id: DocId) -> Result<(), DocStoreError> {
-        debug!("delete namespace='{}' id={:?}", namespace, id);
-        let _write = self.enter_write(namespace)?;
-        let key = id.to_bytes();
+        self.timed(namespace, crate::metrics::Operation::Delete, async {
+            debug!("delete namespace='{}' id={:?}", namespace, id);
+            let _write = self.enter_write(namespace)?;
+            let key = id.to_bytes();
 
-        #[cfg(feature = "semantic-search")]
-        let schema = self.load_schema(namespace)?;
-        #[cfg(feature = "semantic-search")]
-        if schema.is_semantic_search_enabled() {
-            let _writing = self.begin_vector_write(namespace, &key);
-            self.clear_doc_vectors(namespace, &key).await?;
+            #[cfg(feature = "semantic-search")]
+            let schema = self.load_schema(namespace)?;
+            #[cfg(feature = "semantic-search")]
+            if schema.is_semantic_search_enabled() {
+                let _writing = self.begin_vector_write(namespace, &key);
+                self.clear_doc_vectors(namespace, &key).await?;
+                let ns = self.store_ns(namespace).await?;
+                ns.delete(key).await?;
+                return Ok(());
+            }
+
             let ns = self.store_ns(namespace).await?;
             ns.delete(key).await?;
-            return Ok(());
-        }
-
-        let ns = self.store_ns(namespace).await?;
-        ns.delete(key).await?;
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// Retrieve a single document by its primary key.
     ///
     /// Returns `None` if no document with that ID exists.
     pub async fn get(&self, namespace: &str, id: DocId) -> Result<Option<serde_json::Value>, DocStoreError> {
-        let ns = self.store_ns(namespace).await?;
-        match ns.get(id.to_bytes()).await? {
-            None => Ok(None),
-            Some(bytes) => {
-                let doc = serde_json::from_slice(&bytes).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
-                Ok(Some(doc))
+        self.timed(namespace, crate::metrics::Operation::Get, async {
+            let ns = self.store_ns(namespace).await?;
+            match ns.get(id.to_bytes()).await? {
+                None => Ok(None),
+                Some(bytes) => {
+                    let doc = serde_json::from_slice(&bytes).map_err(|e| DocStoreError::InvalidId(e.to_string()))?;
+                    Ok(Some(doc))
+                }
             }
-        }
+        })
+        .await
+    }
+
+    /// Read several documents of `namespace` by id in one batch, in the order
+    /// asked; `None` for an id with no document.
+    ///
+    /// This is how a search's results are read. It is not counted as gets in
+    /// the store's metrics: the reads belong to the search that asked for them.
+    pub async fn get_documents(&self, namespace: &str, ids: &[DocId]) -> Result<Vec<Option<serde_json::Value>>, DocStoreError> {
+        let ns = self.store_ns(namespace).await?;
+        let values = ns.get_multiple(ids.iter().map(|id| id.to_bytes()).collect()).await?;
+        values
+            .into_iter()
+            .map(|v| {
+                v.map(|bytes| serde_json::from_slice(&bytes).map_err(|e| DocStoreError::InvalidId(e.to_string())))
+                    .transpose()
+            })
+            .collect()
     }
 
     /// Make every document write that has returned visible to field queries

@@ -108,7 +108,7 @@ impl AsyncDb {
     }
 
     /// Snapshot of engine-wide operational metrics (runtime counters).
-    pub fn ops_metrics(&self) -> crate::support::metrics::MetricsSnapshot {
+    pub fn ops_metrics(&self) -> crate::metrics::EngineMetricsSnapshot {
         self.inner.ops_metrics()
     }
 
@@ -119,12 +119,12 @@ impl AsyncDb {
     }
 
     /// Operational metrics for a single namespace, by name.
-    pub fn ops_metrics_for(&self, namespace: &str) -> Result<crate::support::metrics::MetricsSnapshot> {
+    pub fn ops_metrics_for(&self, namespace: &str) -> Result<crate::metrics::EngineMetricsSnapshot> {
         self.inner.ops_metrics_for(namespace)
     }
 
     /// Per-namespace operational metrics for every live namespace, keyed by name.
-    pub fn ops_metrics_by_namespace(&self) -> Vec<(String, crate::support::metrics::MetricsSnapshot)> {
+    pub fn ops_metrics_by_namespace(&self) -> Vec<(String, crate::metrics::EngineMetricsSnapshot)> {
         self.inner.ops_metrics_by_namespace()
     }
 

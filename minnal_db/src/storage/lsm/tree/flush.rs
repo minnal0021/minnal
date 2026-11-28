@@ -216,7 +216,7 @@ impl LSMTree {
     /// Flush current memtable to read-only layer
     pub(super) fn flush_memtable(&self) -> Result<()> {
         if let Some(m) = self.metrics() {
-            Metrics::bump(&m.memtable_flushes);
+            EngineMetrics::bump(&m.memtable_flushes);
         }
         let mut memtable = self.memtable.write();
         let records = memtable.collect_records();

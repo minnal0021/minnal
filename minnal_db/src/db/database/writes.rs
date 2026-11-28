@@ -174,9 +174,9 @@ impl Database {
         // Record write counters against this namespace's metrics (the store is
         // already in hand, so this is no extra lookup).
         if let Some(m) = kv_store.metrics() {
-            crate::support::metrics::Metrics::bump(&m.puts);
-            crate::support::metrics::Metrics::bump(&m.wal_writes);
-            crate::support::metrics::Metrics::add(
+            crate::metrics::EngineMetrics::bump(&m.puts);
+            crate::metrics::EngineMetrics::bump(&m.wal_writes);
+            crate::metrics::EngineMetrics::add(
                 &m.wal_bytes_appended,
                 wal_pointer.size as u64 + u64::from(crate::db::wal::segmented_log::FRAME_HEADER_LEN),
             );
@@ -186,7 +186,7 @@ impl Database {
         if !applied {
             kv_store.note_unapplied_write(key, seq);
             if let Some(m) = kv_store.metrics() {
-                crate::support::metrics::Metrics::bump(&m.apply_failures);
+                crate::metrics::EngineMetrics::bump(&m.apply_failures);
             }
         }
 
@@ -213,9 +213,9 @@ impl Database {
     fn commit_wal(&self, end: u64) -> Result<()> {
         let delay = Duration::from_micros(self.config.sync_config.commit_delay_us);
         let led = self.wal.commit(end, delay).map_err(wal_write_error)?;
-        crate::support::metrics::Metrics::bump(&self.metrics.wal_commit_writes);
+        crate::metrics::EngineMetrics::bump(&self.metrics.wal_commit_writes);
         if led {
-            crate::support::metrics::Metrics::bump(&self.metrics.wal_commit_rounds);
+            crate::metrics::EngineMetrics::bump(&self.metrics.wal_commit_rounds);
         }
         Ok(())
     }
@@ -242,7 +242,7 @@ impl Database {
         self.check_write_size(key, value)?;
         let kv_store = self.get_store(namespace_id)?;
         if let Some(m) = kv_store.metrics() {
-            crate::support::metrics::Metrics::bump(&m.no_wal_puts);
+            crate::metrics::EngineMetrics::bump(&m.no_wal_puts);
         }
         // No WAL entry exists for this write, so until the memtable is flushed
         // it lives only in memory — the background flusher uses this to bound
@@ -336,7 +336,7 @@ impl Database {
         self.check_write_size(key, &[])?;
         let kv_store = self.get_store(namespace_id)?;
         if let Some(m) = kv_store.metrics() {
-            crate::support::metrics::Metrics::bump(&m.no_wal_deletes);
+            crate::metrics::EngineMetrics::bump(&m.no_wal_deletes);
         }
         kv_store.note_no_wal_write();
         self.note_no_wal_index_exposure(namespace_id);
@@ -395,7 +395,7 @@ impl Database {
         let _stripe = kv_store.lock_key(key);
 
         if let Some(m) = kv_store.metrics() {
-            crate::support::metrics::Metrics::bump(&m.merges);
+            crate::metrics::EngineMetrics::bump(&m.merges);
         }
 
         Self::warn_if_merging_over_an_unapplied_write(&kv_store, namespace_id, key);
@@ -448,7 +448,7 @@ impl Database {
         let _stripe = kv_store.lock_key(key);
 
         if let Some(m) = kv_store.metrics() {
-            crate::support::metrics::Metrics::bump(&m.merges);
+            crate::metrics::EngineMetrics::bump(&m.merges);
         }
 
         Self::warn_if_merging_over_an_unapplied_write(&kv_store, namespace_id, key);
@@ -551,9 +551,9 @@ impl Database {
         let kv_store = self.get_store(namespace_id)?;
 
         if let Some(m) = kv_store.metrics() {
-            crate::support::metrics::Metrics::bump(&m.deletes);
-            crate::support::metrics::Metrics::bump(&m.wal_writes);
-            crate::support::metrics::Metrics::add(
+            crate::metrics::EngineMetrics::bump(&m.deletes);
+            crate::metrics::EngineMetrics::bump(&m.wal_writes);
+            crate::metrics::EngineMetrics::add(
                 &m.wal_bytes_appended,
                 wal_pointer.size as u64 + u64::from(crate::db::wal::segmented_log::FRAME_HEADER_LEN),
             );
@@ -563,7 +563,7 @@ impl Database {
         if !applied {
             kv_store.note_unapplied_write(key, seq);
             if let Some(m) = kv_store.metrics() {
-                crate::support::metrics::Metrics::bump(&m.apply_failures);
+                crate::metrics::EngineMetrics::bump(&m.apply_failures);
             }
         }
 

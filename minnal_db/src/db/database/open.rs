@@ -123,7 +123,7 @@ impl Database {
         let fail_log_dir = config.fail_log_dir.clone().unwrap_or_else(|| db_path.join("fail_logs"));
 
         // The engine-wide counters, shared with the vector index WAL.
-        let metrics = Arc::new(crate::support::metrics::Metrics::default());
+        let metrics = Arc::new(crate::metrics::EngineMetrics::default());
         let vector_index_wal = Arc::new(Self::open_vector_index_wal(db_path, &metrics)?);
 
         // One write-buffer budget for every field index of this database.
@@ -178,7 +178,7 @@ impl Database {
     /// Open the vector index WAL in its directory, sharing the engine-wide
     /// counters. `finish_open` releases the records of namespaces no longer in
     /// the registry once it is loaded.
-    pub(super) fn open_vector_index_wal(db_path: &Path, metrics: &Arc<crate::support::metrics::Metrics>) -> Result<VectorIndexWal> {
+    pub(super) fn open_vector_index_wal(db_path: &Path, metrics: &Arc<crate::metrics::EngineMetrics>) -> Result<VectorIndexWal> {
         let (wal, report) = VectorIndexWal::open(
             &crate::layout::vector_index_wal_dir(db_path),
             crate::db::wal::vector_index_wal::DEFAULT_SEGMENT_SIZE,

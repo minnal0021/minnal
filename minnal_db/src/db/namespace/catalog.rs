@@ -50,7 +50,7 @@ impl Database {
     /// recovery replays into it.
     fn prepare_opened_store(&self, kv_store: &KVStore) {
         kv_store.set_seq_counter(self.next_seq.clone());
-        kv_store.set_metrics(Arc::new(crate::support::metrics::Metrics::default()));
+        kv_store.set_metrics(Arc::new(crate::metrics::EngineMetrics::default()));
         kv_store.set_index_gap_sink(Some(
             Arc::clone(&self.rejected_index_updates) as Arc<dyn crate::kv_store::index_set::IndexGapSink>
         ));

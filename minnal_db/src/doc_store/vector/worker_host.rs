@@ -15,6 +15,7 @@ pub(crate) struct DocStoreWorkerHost {
     pub(crate) db: Arc<AsyncDb>,
     pub(crate) schemas: Arc<SchemaStore>,
     pub(crate) in_flight: Arc<InFlightWrites>,
+    pub(crate) operations: Arc<crate::metrics::OperationRegistry>,
 }
 
 impl WorkerHost for DocStoreWorkerHost {
@@ -34,6 +35,10 @@ impl WorkerHost for DocStoreWorkerHost {
     /// created has no entries yet (it takes no writes until it is created).
     fn store_exists(&self, namespace: &str) -> bool {
         self.schemas.state(namespace).is_some_and(|s| s != NamespaceState::Deleting)
+    }
+
+    fn record_embed(&self, namespace: &str, elapsed: std::time::Duration, failed: bool) {
+        self.operations.store(namespace).record(crate::metrics::Operation::Embed, elapsed, failed);
     }
 
     fn write_in_progress(&self, namespace: &str, key: &[u8]) -> bool {

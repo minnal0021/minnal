@@ -34,49 +34,55 @@ impl DocStore {
     /// [`kv_put_no_wal`](Self::kv_put_no_wal); `skip_wal` selects the value-write
     /// durability path.
     async fn kv_put_inner(&self, namespace: &str, key: &serde_json::Value, value: &serde_json::Value, skip_wal: bool) -> Result<(), DocStoreError> {
-        let _write = self.enter_write(namespace)?;
-        let schema = self.load_kv_schema(namespace)?;
-        let key_bytes = schema.key_type.serialize_key(key)?;
-        let value_bytes = schema.value_type.serialize_value(value)?;
-        let ns = self.store_ns(namespace).await?;
+        self.timed(namespace, crate::metrics::Operation::Put, async {
+            let _write = self.enter_write(namespace)?;
+            let schema = self.load_kv_schema(namespace)?;
+            let key_bytes = schema.key_type.serialize_key(key)?;
+            let value_bytes = schema.value_type.serialize_value(value)?;
+            let ns = self.store_ns(namespace).await?;
 
-        // The vector-queue op first, then the value, as separate single ops, with
-        // the key marked as being written until the value write returns (see
-        // kv_put docs).
-        #[cfg(feature = "semantic-search")]
-        let _writing = if self.notify.is_some() && schema.is_semantic_search_enabled() {
-            let writing = self.begin_vector_write(namespace, &key_bytes);
-            match value.as_str() {
-                Some(text) if !text.is_empty() => vector_kv::enqueue_embed(&self.db, namespace, &key_bytes, text).await?,
-                // No embedding text any more: drop the vectors, and any pending
-                // embed, of the older value.
-                _ => self.clear_doc_vectors_if_any(namespace, &key_bytes).await?,
+            // The vector-queue op first, then the value, as separate single ops, with
+            // the key marked as being written until the value write returns (see
+            // kv_put docs).
+            #[cfg(feature = "semantic-search")]
+            let _writing = if self.notify.is_some() && schema.is_semantic_search_enabled() {
+                let writing = self.begin_vector_write(namespace, &key_bytes);
+                match value.as_str() {
+                    Some(text) if !text.is_empty() => vector_kv::enqueue_embed(&self.db, namespace, &key_bytes, text).await?,
+                    // No embedding text any more: drop the vectors, and any pending
+                    // embed, of the older value.
+                    _ => self.clear_doc_vectors_if_any(namespace, &key_bytes).await?,
+                }
+                Some(writing)
+            } else {
+                None
+            };
+
+            if skip_wal {
+                ns.put_no_wal(key_bytes, value_bytes).await?;
+            } else {
+                ns.put(key_bytes, value_bytes).await?;
             }
-            Some(writing)
-        } else {
-            None
-        };
 
-        if skip_wal {
-            ns.put_no_wal(key_bytes, value_bytes).await?;
-        } else {
-            ns.put(key_bytes, value_bytes).await?;
-        }
-
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// Retrieve a value by key from a KV namespace.
     ///
     /// Returns `None` when the key does not exist.
     pub async fn kv_get(&self, namespace: &str, key: &serde_json::Value) -> Result<Option<serde_json::Value>, DocStoreError> {
-        let schema = self.load_kv_schema(namespace)?;
-        let key_bytes = schema.key_type.serialize_key(key)?;
-        let ns = self.store_ns(namespace).await?;
-        match ns.get(key_bytes).await? {
-            Some(bytes) => Ok(Some(schema.value_type.deserialize_value(&bytes)?)),
-            None => Ok(None),
-        }
+        self.timed(namespace, crate::metrics::Operation::Get, async {
+            let schema = self.load_kv_schema(namespace)?;
+            let key_bytes = schema.key_type.serialize_key(key)?;
+            let ns = self.store_ns(namespace).await?;
+            match ns.get(key_bytes).await? {
+                Some(bytes) => Ok(Some(schema.value_type.deserialize_value(&bytes)?)),
+                None => Ok(None),
+            }
+        })
+        .await
     }
 
     /// Retrieve a value by its raw URL-path key string from a KV namespace.
@@ -86,13 +92,16 @@ impl DocStore {
     ///
     /// [`kv_get`]: DocStore::kv_get
     pub async fn kv_get_by_str(&self, namespace: &str, raw_key: &str) -> Result<Option<serde_json::Value>, DocStoreError> {
-        let schema = self.load_kv_schema(namespace)?;
-        let key_bytes = schema.key_type.serialize_key_from_str(raw_key)?;
-        let ns = self.store_ns(namespace).await?;
-        match ns.get(key_bytes).await? {
-            Some(bytes) => Ok(Some(schema.value_type.deserialize_value(&bytes)?)),
-            None => Ok(None),
-        }
+        self.timed(namespace, crate::metrics::Operation::Get, async {
+            let schema = self.load_kv_schema(namespace)?;
+            let key_bytes = schema.key_type.serialize_key_from_str(raw_key)?;
+            let ns = self.store_ns(namespace).await?;
+            match ns.get(key_bytes).await? {
+                Some(bytes) => Ok(Some(schema.value_type.deserialize_value(&bytes)?)),
+                None => Ok(None),
+            }
+        })
+        .await
     }
 
     /// Delete a key from a KV namespace.  No-op when the key does not exist.
@@ -106,22 +115,25 @@ impl DocStore {
     /// tombstone, never an orphaned vector. The worker compares the tombstone with
     /// the store, finds the value still there, and re-embeds it.
     pub async fn kv_delete(&self, namespace: &str, raw_key: &str) -> Result<(), DocStoreError> {
-        let _write = self.enter_write(namespace)?;
-        let schema = self.load_kv_schema(namespace)?;
-        let key_bytes = schema.key_type.serialize_key_from_str(raw_key)?;
+        self.timed(namespace, crate::metrics::Operation::Delete, async {
+            let _write = self.enter_write(namespace)?;
+            let schema = self.load_kv_schema(namespace)?;
+            let key_bytes = schema.key_type.serialize_key_from_str(raw_key)?;
 
-        #[cfg(feature = "semantic-search")]
-        if schema.is_semantic_search_enabled() {
-            let _writing = self.begin_vector_write(namespace, &key_bytes);
-            self.clear_doc_vectors(namespace, &key_bytes).await?;
+            #[cfg(feature = "semantic-search")]
+            if schema.is_semantic_search_enabled() {
+                let _writing = self.begin_vector_write(namespace, &key_bytes);
+                self.clear_doc_vectors(namespace, &key_bytes).await?;
+                let ns = self.store_ns(namespace).await?;
+                ns.delete(key_bytes).await?;
+                return Ok(());
+            }
+
             let ns = self.store_ns(namespace).await?;
             ns.delete(key_bytes).await?;
-            return Ok(());
-        }
-
-        let ns = self.store_ns(namespace).await?;
-        ns.delete(key_bytes).await?;
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// Return entries in `[start, end)` from a KV namespace, one cursor page at a time.
@@ -138,23 +150,26 @@ impl DocStore {
         cursor: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<CursorPage<(serde_json::Value, serde_json::Value)>, DocStoreError> {
-        let schema = self.load_kv_schema(namespace)?;
-        let start_bytes = schema.key_type.serialize_key_from_str(start)?;
-        let end_bytes = end.map(|e| schema.key_type.serialize_key_from_str(e)).transpose()?;
-        let scan_start = clamp_cursor(cursor, start_bytes);
-        let ns = self.store_ns(namespace).await?;
-        let (pairs, next_cursor) = ns.scan(Some(scan_start), end_bytes, limit).await?;
+        self.timed(namespace, crate::metrics::Operation::Scan, async {
+            let schema = self.load_kv_schema(namespace)?;
+            let start_bytes = schema.key_type.serialize_key_from_str(start)?;
+            let end_bytes = end.map(|e| schema.key_type.serialize_key_from_str(e)).transpose()?;
+            let scan_start = clamp_cursor(cursor, start_bytes);
+            let ns = self.store_ns(namespace).await?;
+            let (pairs, next_cursor) = ns.scan(Some(scan_start), end_bytes, limit).await?;
 
-        let results = pairs
-            .into_iter()
-            .map(|(k, v)| -> Result<_, DocStoreError> {
-                let key = schema.key_type.deserialize_key(&k)?;
-                let value = schema.value_type.deserialize_value(&v)?;
-                Ok((key, value))
-            })
-            .collect::<Result<_, _>>()?;
+            let results = pairs
+                .into_iter()
+                .map(|(k, v)| -> Result<_, DocStoreError> {
+                    let key = schema.key_type.deserialize_key(&k)?;
+                    let value = schema.value_type.deserialize_value(&v)?;
+                    Ok((key, value))
+                })
+                .collect::<Result<_, _>>()?;
 
-        Ok(CursorPage::new(results, next_cursor))
+            Ok(CursorPage::new(results, next_cursor))
+        })
+        .await
     }
 
     /// Return entries whose key starts with `prefix` from a KV namespace, one cursor
@@ -172,23 +187,26 @@ impl DocStore {
         cursor: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<CursorPage<(serde_json::Value, serde_json::Value)>, DocStoreError> {
-        let schema = self.load_kv_schema(namespace)?;
-        let prefix_bytes = schema.key_type.serialize_key_from_str(prefix)?;
-        let end_bytes = prefix_upper_bound(&prefix_bytes);
-        let scan_start = clamp_cursor(cursor, prefix_bytes.clone());
-        let ns = self.store_ns(namespace).await?;
-        let (pairs, next_cursor) = ns.scan(Some(scan_start), end_bytes, limit).await?;
+        self.timed(namespace, crate::metrics::Operation::Scan, async {
+            let schema = self.load_kv_schema(namespace)?;
+            let prefix_bytes = schema.key_type.serialize_key_from_str(prefix)?;
+            let end_bytes = prefix_upper_bound(&prefix_bytes);
+            let scan_start = clamp_cursor(cursor, prefix_bytes.clone());
+            let ns = self.store_ns(namespace).await?;
+            let (pairs, next_cursor) = ns.scan(Some(scan_start), end_bytes, limit).await?;
 
-        let results = pairs
-            .into_iter()
-            .map(|(k, v)| -> Result<_, DocStoreError> {
-                let key = schema.key_type.deserialize_key(&k)?;
-                let value = schema.value_type.deserialize_value(&v)?;
-                Ok((key, value))
-            })
-            .collect::<Result<_, _>>()?;
+            let results = pairs
+                .into_iter()
+                .map(|(k, v)| -> Result<_, DocStoreError> {
+                    let key = schema.key_type.deserialize_key(&k)?;
+                    let value = schema.value_type.deserialize_value(&v)?;
+                    Ok((key, value))
+                })
+                .collect::<Result<_, _>>()?;
 
-        Ok(CursorPage::new(results, next_cursor))
+            Ok(CursorPage::new(results, next_cursor))
+        })
+        .await
     }
 
     /// Run an ANN semantic search against a KV namespace with `value_type = str`.
@@ -208,41 +226,44 @@ impl DocStore {
         overrides: &SearchSpec,
         pagination: crate::doc_store::pagination::Pagination,
     ) -> Result<crate::doc_store::pagination::Page<crate::semantic_search::index::vector_index::QueryResult>, DocStoreError> {
-        if self.semantic_ctx.is_none() {
-            return Err(DocStoreError::EmbeddingFailed("semantic search not configured on this store".into()));
-        }
-        let schema = self.load_kv_schema(namespace)?;
-        if !schema.is_semantic_search_enabled() {
-            return Err(DocStoreError::SemanticSearchNotEnabled {
-                namespace: namespace.to_string(),
-            });
-        }
-        let ns = self
-            .namespace_semantics(namespace, schema.ns_id, &self.schemas.vector_settings(namespace)?.0, overrides)
+        self.timed(namespace, crate::metrics::Operation::Search, async {
+            if self.semantic_ctx.is_none() {
+                return Err(DocStoreError::EmbeddingFailed("semantic search not configured on this store".into()));
+            }
+            let schema = self.load_kv_schema(namespace)?;
+            if !schema.is_semantic_search_enabled() {
+                return Err(DocStoreError::SemanticSearchNotEnabled {
+                    namespace: namespace.to_string(),
+                });
+            }
+            let ns = self
+                .namespace_semantics(namespace, schema.ns_id, &self.schemas.vector_settings(namespace)?.0, overrides)
+                .await?;
+
+            let (query_dense, query_sparse) = ns.query_embeddings(&self.db, query_text).await?;
+
+            let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
+                .await
+                .map_err(|e| DocStoreError::EmbeddingFailed(e.to_string()))?;
+            // Search under the routing epoch: a split cannot delete a posting's old
+            // keys while this search may still be scanning by the routing before it.
+            let _epoch = ns.partition.read_epoch().await;
+            let partition = ns.partition.snapshot();
+            let all = crate::semantic_search::service::search(
+                &ns.config,
+                namespace,
+                &*partition,
+                &query_sparse,
+                &query_dense,
+                &db_store,
+                None::<fn(&[u8]) -> bool>,
+                None,
+            )
             .await?;
 
-        let (query_dense, query_sparse) = ns.query_embeddings(&self.db, query_text).await?;
-
-        let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
-            .await
-            .map_err(|e| DocStoreError::EmbeddingFailed(e.to_string()))?;
-        // Search under the routing epoch: a split cannot delete a posting's old
-        // keys while this search may still be scanning by the routing before it.
-        let _epoch = ns.partition.read_epoch().await;
-        let partition = ns.partition.snapshot();
-        let all = crate::semantic_search::service::search(
-            &ns.config,
-            namespace,
-            &*partition,
-            &query_sparse,
-            &query_dense,
-            &db_store,
-            None::<fn(&[u8]) -> bool>,
-            None,
-        )
-        .await?;
-
-        Ok(crate::doc_store::pagination::Page::from_vec(all, pagination))
+            Ok(crate::doc_store::pagination::Page::from_vec(all, pagination))
+        })
+        .await
     }
 }
 

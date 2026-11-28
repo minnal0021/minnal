@@ -1,6 +1,6 @@
 //! Shared utilities with no better home: key bucketing and prefixes, durable
-//! file writes, running a worker's blocking pass, and the `file_lock`, `hex`,
-//! `metrics` and SIMD helpers.
+//! file writes, running a worker's blocking pass, and the `file_lock`, `hex`
+//! and SIMD helpers.
 
 use mm3h::Murmur3Hasher;
 use std::hash::Hasher;
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "doc-store")]
 pub(crate) mod file_lock;
 pub mod hex;
-pub mod metrics;
+
 #[cfg(test)]
 pub(crate) mod runtime_probe;
 pub(crate) mod simd_support;

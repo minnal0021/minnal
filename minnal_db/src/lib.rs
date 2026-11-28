@@ -76,6 +76,7 @@ pub mod config_file;
 pub mod db;
 pub mod defaults;
 pub mod error;
+pub mod metrics;
 mod storage;
 mod support;
 
@@ -252,9 +253,9 @@ pub use db::stats::Stats;
 /// Per-GC-run statistics returned by [`AsyncDb::garbage_collect`].
 pub use db::stats::GCStats;
 
-/// Engine-wide operational metrics (runtime counters) and their serializable
-/// snapshot, returned by [`AsyncDb::ops_metrics`].
-pub use support::metrics::{Metrics, MetricsSnapshot};
+/// The storage engine's runtime counters and their serializable snapshot,
+/// returned by [`AsyncDb::ops_metrics`]. Every other metric is in [`metrics`].
+pub use metrics::{EngineMetrics, EngineMetricsSnapshot};
 
 pub use db::wal::segmented_log::LogPosition;
 /// Snapshot of WAL state returned by [`AsyncDb::wal_metadata`].
@@ -294,7 +295,7 @@ pub use storage::value_log::SegmentStats;
 pub use doc_store::{
     AttributeDef, AttributeType, AuditEvent, AuditRecord, BuildStatus, CursorPage, DocId, DocStore, DocStoreError, DocStoreSchema,
     FieldBuildProgress, IndexKind, IndexSpec, IndexType, JobRecord, KeyType, KvKeyType, KvStoreSchema, KvValueType, LifecycleConfig, MAX_INDICES,
-    MAX_STR_KEY_LEN, NamespaceState, Page, Pagination, SchemaAmendment, SchemaError, StoreType, StrKey,
+    MAX_STR_KEY_LEN, MetricsHistory, NamespaceState, Page, Pagination, SchemaAmendment, SchemaError, StoreType, StrKey,
 };
 
 // Document-store types that only exist alongside `semantic-search`.

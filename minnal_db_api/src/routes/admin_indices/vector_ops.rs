@@ -148,8 +148,8 @@ pub async fn vector_query_cache_clear(State(state): State<AppState>) -> Result<J
 /// documents. Split by pass (`sparse` = Pass 1, `dense` =
 /// Pass 2). For a single namespace use
 /// [`GET /admin/indices/{ns}/vector/corruption-metrics`](vector_corruption_metrics_ns).
-pub async fn vector_corruption_metrics() -> Json<std::collections::BTreeMap<String, minnal_db::semantic_search::metrics::VectorMetricsSnapshot>> {
-    Json(minnal_db::semantic_search::metrics::snapshot_all())
+pub async fn vector_corruption_metrics() -> Json<std::collections::BTreeMap<String, minnal_db::metrics::vector_corruption::VectorMetricsSnapshot>> {
+    Json(minnal_db::metrics::vector_corruption::snapshot_all())
 }
 
 // ── GET /admin/indices/{ns}/vector/corruption-metrics ─────────────────────────
@@ -157,6 +157,6 @@ pub async fn vector_corruption_metrics() -> Json<std::collections::BTreeMap<Stri
 /// `GET /admin/indices/{ns}/vector/corruption-metrics` — corruption counts for a
 /// single namespace (all-zero if the namespace has never recorded a corruption).
 /// See [`vector_corruption_metrics`] for the cross-namespace view and semantics.
-pub async fn vector_corruption_metrics_ns(Path(ns): Path<String>) -> Json<minnal_db::semantic_search::metrics::VectorMetricsSnapshot> {
-    Json(minnal_db::semantic_search::metrics::snapshot(&ns))
+pub async fn vector_corruption_metrics_ns(Path(ns): Path<String>) -> Json<minnal_db::metrics::vector_corruption::VectorMetricsSnapshot> {
+    Json(minnal_db::metrics::vector_corruption::snapshot(&ns))
 }

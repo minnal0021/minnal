@@ -64,7 +64,7 @@ impl Database {
         kv_store.set_seq_counter(self.next_seq.clone());
         // Per-namespace metrics: each store owns its own counters; the engine-wide
         // view is the sum of all stores' snapshots plus the global instance.
-        kv_store.set_metrics(std::sync::Arc::new(crate::support::metrics::Metrics::default()));
+        kv_store.set_metrics(std::sync::Arc::new(crate::metrics::EngineMetrics::default()));
         kv_store.set_index_gap_sink(Some(
             Arc::clone(&self.rejected_index_updates) as Arc<dyn crate::kv_store::index_set::IndexGapSink>
         ));

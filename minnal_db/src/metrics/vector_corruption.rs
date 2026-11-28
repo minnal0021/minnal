@@ -1,22 +1,24 @@
-//! Vector-search corruption metrics — cumulative, per-namespace counters.
+//! Vector-search corruption counters: cumulative, per namespace.
 //!
 //! These count how often a stored vector-index entry was **skipped during search
 //! because its bytes failed to deserialize** (corruption, or a write-path bug).
 //! Together with the per-skip `warn!` logging they make index degradation
-//! *trackable*, not just log-visible: sample [`snapshot`] twice to compute a rate,
-//! or alert on a non-zero/rising value. They are monotonically-increasing counters
-//! since process start.
+//! *trackable*, not just log-visible: the metrics recorder stores them with each
+//! store's sample, so their rate is charted like any other counter. They are
+//! monotonically-increasing counters since process start.
 //!
 //! Counters are **kept per namespace** so a degraded namespace is distinguishable
 //! from a healthy one. They live **in memory only** — a process-global map of
-//! `Relaxed` atomics behind a `RwLock`, reset to zero on restart. A corrupt entry
+//! `Relaxed` atomics behind a `parking_lot` `RwLock`, reset to zero on restart. A corrupt entry
 //! is a rare, off-hot-path event, so the lock cost on record is irrelevant and a
 //! global map (rather than a handle threaded through [`crate::semantic_search::service::search`]) is
 //! both sufficient and the least invasive.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, RwLock};
+
+use parking_lot::RwLock;
 
 use serde::Serialize;
 
@@ -38,12 +40,12 @@ static METRICS: LazyLock<RwLock<BTreeMap<String, VectorMetrics>>> = LazyLock::ne
 fn record(namespace: &str, select: impl Fn(&VectorMetrics) -> &AtomicU64) {
     // Fast path: the namespace already has counters — a shared read lock suffices
     // because the counter itself is an atomic.
-    if let Some(m) = METRICS.read().expect("vector metrics lock poisoned").get(namespace) {
+    if let Some(m) = METRICS.read().get(namespace) {
         select(m).fetch_add(1, Ordering::Relaxed);
         return;
     }
     // Slow path (first corruption for this namespace): insert then increment.
-    let mut map = METRICS.write().expect("vector metrics lock poisoned");
+    let mut map = METRICS.write();
     let m = map.entry(namespace.to_owned()).or_default();
     select(m).fetch_add(1, Ordering::Relaxed);
 }
@@ -87,18 +89,13 @@ impl VectorMetricsSnapshot {
 /// dropped, so a later `snapshot`/`snapshot_all` no longer reports the removed
 /// index. A no-op if the namespace has no recorded counters.
 pub fn reset(namespace: &str) {
-    METRICS.write().expect("vector metrics lock poisoned").remove(namespace);
+    METRICS.write().remove(namespace);
 }
 
 /// Snapshot the corruption counters for one `namespace`. Returns all-zero for a
 /// namespace that has never recorded a corruption.
 pub fn snapshot(namespace: &str) -> VectorMetricsSnapshot {
-    METRICS
-        .read()
-        .expect("vector metrics lock poisoned")
-        .get(namespace)
-        .map(VectorMetricsSnapshot::read_from)
-        .unwrap_or_default()
+    METRICS.read().get(namespace).map(VectorMetricsSnapshot::read_from).unwrap_or_default()
 }
 
 /// Snapshot the corruption counters for every namespace that has recorded one,
@@ -106,7 +103,6 @@ pub fn snapshot(namespace: &str) -> VectorMetricsSnapshot {
 pub fn snapshot_all() -> BTreeMap<String, VectorMetricsSnapshot> {
     METRICS
         .read()
-        .expect("vector metrics lock poisoned")
         .iter()
         .map(|(ns, m)| (ns.clone(), VectorMetricsSnapshot::read_from(m)))
         .collect()

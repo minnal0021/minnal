@@ -30,6 +30,10 @@ pub(crate) trait WorkerHost: Send + Sync + 'static {
     /// What `namespace`'s document `key` holds now. The caller has seen no write
     /// to it in progress.
     fn document_text(&self, namespace: &str, key: &[u8]) -> impl Future<Output = Result<DocumentText, WorkerError>> + Send;
+
+    /// Record one embed of a `namespace` document: how long it took (the
+    /// embedding call, quantisation and the vector writes) and whether it failed.
+    fn record_embed(&self, namespace: &str, elapsed: std::time::Duration, failed: bool);
 }
 
 /// Why a worker could not carry out a step.

@@ -195,7 +195,10 @@ impl DocStore {
         // Drop any in-memory vector corruption counters for this namespace so a
         // dropped store stops appearing in /admin/indices/vector/corruption-metrics.
         #[cfg(feature = "semantic-search")]
-        crate::semantic_search::metrics::reset(namespace);
+        crate::metrics::vector_corruption::reset(namespace);
+        // Its operation totals stay in the engine-wide sums; a store created
+        // again under this name starts from zero.
+        self.operations.retire(namespace);
 
         Ok(())
     }

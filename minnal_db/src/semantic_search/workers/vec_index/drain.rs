@@ -282,7 +282,7 @@ impl<H: WorkerHost> VecIndexWorker<H> {
             let worker = self.clone();
             let semantics = Arc::clone(&semantics);
             set.spawn(async move {
-                let result = worker.process_one(&entry, semantics.get(&entry.namespace)).await;
+                let result = worker.process_timed(&entry, semantics.get(&entry.namespace)).await;
                 (entry, result)
             });
         }
@@ -301,7 +301,7 @@ impl<H: WorkerHost> VecIndexWorker<H> {
                 let worker = self.clone();
                 let semantics = Arc::clone(&semantics);
                 set.spawn(async move {
-                    let result = worker.process_one(&entry, semantics.get(&entry.namespace)).await;
+                    let result = worker.process_timed(&entry, semantics.get(&entry.namespace)).await;
                     (entry, result)
                 });
             }

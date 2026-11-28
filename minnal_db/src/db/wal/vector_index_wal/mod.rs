@@ -125,8 +125,8 @@
 //! the bytes written.
 
 use crate::db::wal::segmented_log::{self, LogError, LogFormat, Progress, ProgressFile, SegmentedLog, segment_of};
+use crate::metrics::EngineMetrics;
 use crate::namespace::NamespaceId;
-use crate::support::metrics::Metrics;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -359,7 +359,7 @@ pub(crate) struct VectorIndexWal {
     /// marker read at open). Used by [`replay`](VectorIndexWal::replay).
     opened_progress: Progress,
     /// The database's engine-wide counters.
-    metrics: Arc<Metrics>,
+    metrics: Arc<EngineMetrics>,
     /// Test-only fault: the next marker write fails.
     #[cfg(test)]
     fail_next_marker_write: std::sync::atomic::AtomicBool,
@@ -408,7 +408,7 @@ impl VectorIndexWal {
     /// torn tail, a new segment when the marker names positions past the
     /// tail), decoding every record at or above the cut for the highest seq
     /// and for who holds the cut.
-    pub(crate) fn open(dir: &Path, segment_size: u32, metrics: Arc<Metrics>) -> Result<(Self, OpenReport)> {
+    pub(crate) fn open(dir: &Path, segment_size: u32, metrics: Arc<EngineMetrics>) -> Result<(Self, OpenReport)> {
         // Checked on read: a safe offset below the cut is corruption.
         let marker = if dir.exists() { read_progress(dir)? } else { None };
         let cut = marker.as_ref().map_or(0, |p| p.cut);
@@ -518,8 +518,8 @@ impl VectorIndexWal {
             }
         }
 
-        Metrics::bump(&self.metrics.vector_wal_appends);
-        Metrics::add(&self.metrics.vector_wal_bytes_appended, end - start);
+        EngineMetrics::bump(&self.metrics.vector_wal_appends);
+        EngineMetrics::add(&self.metrics.vector_wal_bytes_appended, end - start);
         Ok(write)
     }
 
@@ -531,7 +531,7 @@ impl VectorIndexWal {
     /// failure poisons the log (see the module docs).
     pub(crate) fn sync(&self) -> Result<()> {
         if self.log.sync()? {
-            Metrics::bump(&self.metrics.vector_wal_fsyncs);
+            EngineMetrics::bump(&self.metrics.vector_wal_fsyncs);
         }
         Ok(())
     }
@@ -547,7 +547,7 @@ impl VectorIndexWal {
         let last = self.tracking.lock().last_write.get(&ns).copied();
         match last {
             Some(end) if end > self.log.durable() => {
-                Metrics::bump(&self.metrics.vector_wal_flush_syncs);
+                EngineMetrics::bump(&self.metrics.vector_wal_flush_syncs);
                 self.sync()
             }
             _ => Ok(()),
@@ -843,10 +843,10 @@ impl VectorIndexWal {
     /// Deletes every segment wholly below the retired cut, oldest first, then
     /// fsyncs the directory. Returns `(segments, bytes)` deleted.
     pub(crate) fn garbage_collect(&self) -> Result<(u64, u64)> {
-        Metrics::bump(&self.metrics.vector_wal_gc_runs);
+        EngineMetrics::bump(&self.metrics.vector_wal_gc_runs);
         let (segments, bytes) = self.log.delete_segments_below(segment_of(self.retired_cut()))?;
         if segments > 0 {
-            Metrics::add(&self.metrics.vector_wal_segments_deleted, segments);
+            EngineMetrics::add(&self.metrics.vector_wal_segments_deleted, segments);
         }
         Ok((segments, bytes))
     }

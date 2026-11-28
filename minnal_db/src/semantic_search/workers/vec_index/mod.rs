@@ -309,6 +309,20 @@ impl<H: WorkerHost> VecIndexWorker<H> {
     /// (see the module docs).
     ///
     /// **Clear:** delete the document's vectors and remove the tombstone.
+    /// [`process_one`](Self::process_one), with an embed's duration and
+    /// outcome recorded in its store's metrics. Only an embed is recorded: an
+    /// entry skipped, rewritten or cleared embedded nothing.
+    async fn process_timed(&self, entry: &QueueEntry, semantics: Option<&Result<Arc<NamespaceSemantics>, String>>) -> Result<Processed, WorkerError> {
+        let started = std::time::Instant::now();
+        let result = self.process_one(entry, semantics).await;
+        match &result {
+            Ok(Processed::Written) => self.host.record_embed(&entry.namespace, started.elapsed(), false),
+            Err(_) if entry.kind == QueueEntryKind::Embed => self.host.record_embed(&entry.namespace, started.elapsed(), true),
+            _ => {}
+        }
+        result
+    }
+
     async fn process_one(&self, entry: &QueueEntry, semantics: Option<&Result<Arc<NamespaceSemantics>, String>>) -> Result<Processed, WorkerError> {
         // First, and whatever the namespace's settings: the check needs only the
         // queue and the document.
