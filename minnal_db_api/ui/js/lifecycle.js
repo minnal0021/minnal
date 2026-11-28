@@ -222,6 +222,7 @@ async function loadAdminLifecyclePanel() {
   lifecycle.audit = [];
   lifecycle.cursor = null;
   panel.innerHTML = `
+    ${guideLifecycle()}
     <div class="section-header"><span class="section-title">${s ? `INDEX JOBS — ${esc(s.namespace)} ${storeStateBadge(s)}` : 'RUNNING INDEX JOBS — EVERY STORE'}</span>
       <button class="btn btn-xs btn-ghost" onclick="refreshLifecycleJobs()">↻ Refresh</button></div>
     <p class="text-muted">${s

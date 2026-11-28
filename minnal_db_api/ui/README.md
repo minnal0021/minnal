@@ -205,7 +205,7 @@ split and merge as data arrives. The store view answers one question above all:
 - **Overview** — the rebuild verdict in one line, the store's embedding queue,
   indexing progress and corruption counters, its actions (reindex one document or
   all, retry exhausted entries, drop the vector index) and its queue entries.
-- **Rebuild decision** — a plain-language verdict and the evidence behind it,
+- **Rebuild** — a plain-language verdict and the evidence behind it,
   plus the two actions:
   - *Recall check*: searches sampled real queries (from the query-embedding
     cache, so no embedding calls) twice, reading the store's `max_probes`

@@ -2286,7 +2286,7 @@ const ADMIN_TABS = [
   ['storage', 'Storage',        null],
   ['ops',     'Ops Metrics',    null],
   ['field',   'Field Indexes',  'Field-index builds, health, waste and per-store operations'],
-  ['vector',  'Vector Indexes', 'All vector stores, and the selected store in detail: queue, rebuild decision, partition, code metrics, postings, history and settings'],
+  ['vector',  'Vector Indexes', 'All vector stores, and the selected store in detail: queue, rebuild, partition, code metrics, postings, history and settings'],
   ['lifecycle', 'Lifecycle', 'Index jobs (running and ended, with cancel) and the lifecycle audit log, for the selected store or every store'],
   ['maintenance', 'System Maintenance', 'Server-wide maintenance actions: GC, WAL GC, LSM compaction, field index checkpoint, query-cache clear'],
 ];
@@ -2369,6 +2369,7 @@ async function loadAdminStoragePanel() {
   const panel = document.getElementById('admin-storage-panel');
   if (!panel) return;
   panel.innerHTML = `
+    ${guideStorage()}
     <div class="section">
       <div class="section-header"><span class="section-title">SCHEMA MANAGEMENT</span></div>
       <div class="admin-actions">
@@ -2413,12 +2414,9 @@ function loadAdminMaintenancePanel() {
   const panel = document.getElementById('admin-maintenance-panel');
   if (!panel) return;
   panel.innerHTML = `
+    ${guideMaintenance()}
     <div class="section">
       <div class="section-header"><span class="section-title">SYSTEM MAINTENANCE</span></div>
-      <div class="text-muted" style="font-size:12px;margin-bottom:12px">
-        Each action covers the whole server, not the store selected in the sidebar. The
-        background workers already run them on a schedule; use these to run one now.
-      </div>
       <div class="maint-list">
         ${MAINTENANCE_ACTIONS.map(a => {
           // Field-index actions do not apply to a selected system namespace.
@@ -2441,6 +2439,7 @@ async function loadAdminOpsPanel() {
   const panel = document.getElementById('admin-ops-panel');
   if (!panel) return;
   panel.innerHTML = `
+    ${guideOps()}
     <div class="section">
       <div class="section-header"><span class="section-title">ACTIONS</span></div>
       <div class="admin-actions">
@@ -3655,6 +3654,7 @@ async function loadAdminFieldPanel() {
   if (empty) { panel.innerHTML = empty; return; }
   const ns = fieldScopeNs();
   panel.innerHTML = `
+    ${guideField()}
     <div class="admin-actions">
       <button class="btn btn-secondary" onclick="adminIndexRefresh()">↻ Refresh</button>
       <span class="text-muted" style="font-size:12px">${ns
