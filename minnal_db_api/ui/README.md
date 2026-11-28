@@ -223,6 +223,11 @@ split and merge as data arrives. The store view answers one question above all:
   and calls for re-embedding (vector reindex-all), never for a rebuild; a rebuild
   raises it.
 - **Postings** — every posting, sortable, with its code metrics on request.
+  Sorted by id, entries or chunks, a page reads only its own postings' codes.
+  Sorted by drift, every posting's metrics come from the store's last
+  code-metrics computation (the Code metrics tab), so paging reads nothing more;
+  the page says when that computation ran. The **Centres** tab's code counts
+  come from the same computation.
 - **Probe trace** — type a query and a window of probes (say 1 to 256, or 300
   to 1,000) to watch a search's first pass walk the partition. Probes are
   numbered by distance from the query, 1 the nearest, and a window holds up to
