@@ -38,7 +38,6 @@ const vops = {
   computingCodes: false,
   postings:    { sort: 'id', order: 'asc', state: 'active', codes: false, limit: 100, stack: [null], idx: 0, data: null, next: null },
   centres:     { sort: 'id', order: 'asc', state: '', codes: false, limit: 100, stack: [null], idx: 0, data: null, next: null },
-  allPostings: null,         // every posting (for the size histogram)
   historyKind: 'all',
   rebuildPoll: null,
   loadError:   null,
@@ -243,7 +242,6 @@ function resetVopsStore(ns) {
   vops.queue = null;
   vops.progress = null;
   vops.lastCheck = null;
-  vops.allPostings = null;
   vops.postings = { ...vops.postings, stack: [null], idx: 0, data: null, next: null };
   vops.centres = { ...vops.centres, stack: [null], idx: 0, data: null, next: null };
 }
@@ -404,7 +402,6 @@ function switchVopsTab(id) {
   renderVopsBody();
   if (id === 'postings' && !vops.postings.data) loadVopsPostings();
   if (id === 'centres' && !vops.centres.data) loadVopsCentres();
-  if (id === 'partition' && !vops.allPostings) loadVopsAllPostings();
 }
 
 async function loadVectorOps() {
@@ -435,7 +432,6 @@ async function loadVectorOps() {
   renderVopsBody();
   if (vops.sub === 'postings') loadVopsPostings();
   if (vops.sub === 'centres') loadVopsCentres();
-  if (vops.sub === 'partition') loadVopsAllPostings();
   if (vops.partition?.rebuild?.state === 'running') startRebuildPoll();
 }
 
@@ -757,7 +753,6 @@ function startRebuildPoll() {
         loadStores(); // the store leaves index_maintenance
         const h = await Api.vectorHistory(vops.ns, null, 1000);
         vops.history = h.records ?? [];
-        vops.allPostings = null;
       }
       if (state.activeTab === 'admin' && state.adminTab === 'vector') renderVopsBody();
     } catch { /* keep polling */ }
@@ -765,22 +760,13 @@ function startRebuildPoll() {
 }
 
 // ── Partition sub-tab ────────────────────────────────────────────────────────
-async function loadVopsAllPostings() {
-  try {
-    const r = await Api.vectorPostings(vops.ns, { limit: 10000, sort: 'chunks', order: 'desc' });
-    vops.allPostings = r.results ?? [];
-    if (vops.sub === 'partition') renderVopsBody();
-  } catch { vops.allPostings = []; }
-}
-
+// The server bins the live postings by size (`size_histogram`), so the chart
+// never fetches every posting.
 function sizeHistogram(p) {
-  const live = (vops.allPostings ?? []).filter(x => x.state !== 'retired');
-  if (!live.length) return '<div class="text-muted vops-note">Loading posting sizes…</div>';
+  const hist = p.size_histogram;
+  if (!hist?.counts?.length) return '<div class="text-muted vops-note">No posting sizes yet.</div>';
   const split = p.split_limit ?? 0, merge = p.merge_limit ?? 0;
-  const max = Math.max(split + 1, ...live.map(x => x.chunks));
-  const nb = 24, w = Math.ceil((max + 1) / nb);
-  const bins = Array(nb).fill(0);
-  live.forEach(x => { bins[Math.min(nb - 1, Math.floor(x.chunks / w))]++; });
+  const bins = hist.counts, nb = bins.length, w = hist.bin_width;
   const top = Math.max(...bins, 1);
   const mark = (v, label, cls) => `<div class="vops-hist-mark ${cls}" style="left:${(v / (nb * w)) * 100}%" title="${esc(label)}"><span>${esc(label)}</span></div>`;
   return `<div class="vops-hist" title="Live postings by size (chunks). Most should sit between the merge and split limits.">
@@ -908,7 +894,12 @@ async function computeVopsCodes() {
     const ns = vops.ns;
     await Api.vectorPartition(ns, true);
     const h = await Api.vectorHistory(ns, null, 1000);
-    if (ns === vops.ns) vops.history = h.records ?? [];
+    if (ns === vops.ns) {
+      vops.history = h.records ?? [];
+      // Code-sorted pages are served from the pass just run: reload them.
+      vops.postings = { ...vops.postings, stack: [null], idx: 0, data: null, next: null };
+      vops.centres = { ...vops.centres, stack: [null], idx: 0, data: null, next: null };
+    }
     toast('Code metrics computed');
   } catch (e) {
     toast(`Code metrics failed: ${e.message}`, 'error', 6000);
@@ -949,6 +940,16 @@ function vopsPostingsPage(dir) {
   loadVopsPostings();
 }
 
+// Where a page's code metrics came from: read for this page (`page`), or the
+// store's last code-metrics pass (`pass`), which a new compute on the
+// Code metrics tab replaces.
+function vopsCodesNote(ms, from) {
+  if (!ms) return '';
+  return from === 'page'
+    ? `<div class="text-muted vops-note">Code metrics read for this page's postings, ${esc(when(ms))}.</div>`
+    : `<div class="text-muted vops-note">Code metrics from the store's last code-metrics pass, ${esc(when(ms))}. Postings created since have none (they sort last). Use <b>Compute code metrics now</b> on the Code metrics tab to refresh.</div>`;
+}
+
 function renderVopsPostings() {
   const st = vops.postings;
   const d = st.data;
@@ -963,13 +964,14 @@ function renderVopsPostings() {
       <label title="Only postings in this state. Retired postings are empty records kept for the split/merge lineage.">State <select onchange="setVopsPostings({state:this.value})">
         ${[['', 'all'], ['active', 'active'], ['draining', 'draining'], ['retired', 'retired']].map(([v, l]) => `<option value="${v}" ${v === st.state ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       <label title="Rows per page (at most 10,000).">Rows <input type="number" min="1" max="10000" value="${st.limit}" onchange="setVopsPostings({limit:this.value})"></label>
-      <label title="Add each posting's code metrics. Reads every chunk code of the store (costly on large stores); sorting by drift implies it."><input type="checkbox" ${codes ? 'checked' : ''} onchange="setVopsPostings({codes:this.checked})"> Code metrics</label>
+      <label title="Add each posting's code metrics. Sorted by id, entries or chunks: reads only this page's codes. Sorted by drift (which implies it): from the store's last code-metrics pass, computed once if there is none."><input type="checkbox" ${codes ? 'checked' : ''} onchange="setVopsPostings({codes:this.checked})"> Code metrics</label>
     </div>`;
   if (!d) return head + '<div class="spinner"></div>';
   if (d.error) return head + `<div class="alert alert-error">${esc(d.error)}</div>`;
   const rows = d.results ?? [];
   return head + `
     <div class="text-muted vops-note">${fmt(d.postings)} live postings, ${fmt(d.entries)} entries, ${fmt(d.chunks)} chunks${st.state ? `; ${fmt(d.matched ?? rows.length)} ${esc(st.state)} shown` : ''}. Retired postings are kept as the parents of the split/merge tree; they hold nothing.</div>
+    ${codes ? vopsCodesNote(d.codes_computed_at_ms, st.sort === 'drift' ? 'pass' : 'page') : ''}
     <div class="tbl-wrap"><table class="tbl">
       <thead><tr>
         <th title="The posting's id (its key prefix).">Posting</th>
@@ -1041,7 +1043,7 @@ function renderVopsCentres() {
       <label title="Only centres whose postings are in this state (the most live one when several name it). none: no posting names it.">State <select onchange="setVopsCentres({state:this.value})">
         ${[['', 'all'], ['active', 'active'], ['draining', 'draining'], ['retired', 'retired'], ['none', 'none']].map(([v, l]) => `<option value="${v}" ${v === st.state ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       <label title="Rows per page (at most 10,000).">Rows <input type="number" min="1" max="10000" value="${st.limit}" onchange="setVopsCentres({limit:this.value})"></label>
-      <label title="Count the chunk codes still encoded against each centre. Reads every chunk code of the store (costly on large stores); sorting by codes implies it."><input type="checkbox" ${codes ? 'checked' : ''} onchange="setVopsCentres({codes:this.checked})"> Code counts</label>
+      <label title="Count the chunk codes still encoded against each centre, from the store's last code-metrics pass (computed once if there is none: it reads every chunk code). Sorting by codes implies it."><input type="checkbox" ${codes ? 'checked' : ''} onchange="setVopsCentres({codes:this.checked})"> Code counts</label>
     </div>`;
   if (!d) return head + '<div class="spinner"></div>';
   if (d.error) return head + `<div class="alert alert-error">${esc(d.error)}</div>`;
@@ -1052,6 +1054,7 @@ function renderVopsCentres() {
     <div class="text-muted vops-note">${fmt(d.centres)} centres (${states || 'none'})${st.state ? `; ${fmt(d.matched ?? rows.length)} ${esc(st.state)} shown` : ''}.
       A chunk code keeps the centre it was encoded against when a split or rebuild moves it, so a retired posting's centre stays in use until those documents are re-embedded or deleted.
       ${d.unused != null ? `<b>${fmt(d.unused)}</b> centre${d.unused === 1 ? '' : 's'} no live posting names and no code uses (could be reclaimed).` : 'Tick Code counts to see which centres are still in use.'}</div>
+    ${codes ? vopsCodesNote(d.codes_computed_at_ms, 'pass') : ''}
     <div class="tbl-wrap"><table class="tbl">
       <thead><tr>
         <th title="The centre's id: what chunk codes store as centre_id.">Centre</th>
