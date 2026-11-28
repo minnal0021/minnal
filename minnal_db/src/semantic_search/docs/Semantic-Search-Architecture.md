@@ -1,6 +1,29 @@
 # Semantic Search Architecture
 
-This document describes how semantic search works end to end: embedding generation, dual quantisation, the dynamically partitioned index, two-pass query execution (with optional predicate filtering), storage layout, and crash recovery.
+Semantic search finds the documents whose meaning is closest to a query's, even when they share no words with it. minnal does this in three stages:
+
+1. an external service turns text into vectors, called *embeddings*;
+2. minnal compresses those vectors and indexes them as documents are written;
+3. a search compares the query's vector with the stored ones in two passes: a fast, coarse pass over many candidates, then a precise pass over the best of them.
+
+This document explains the stages in the order a document goes through them (§1–§4), then where everything is stored (§5), the query cache (§6), how the index is kept up to date and crash-safe (§7), and the settings (§8). Start with the overview below; each later section expands one of its steps.
+
+## How it fits together
+
+**Indexing a document.**
+
+1. A document is written, and minnal queues it to be embedded. The write does not wait for the embedding service (§7).
+2. A background worker sends the document's text to the embedding service in one request: the whole text, followed by the text cut into overlapping pieces called *chunks* (§1).
+3. The service returns one vector per string. minnal compresses each vector into a short *code* (§2): the whole-document vector at 8 bits per dimension, and each chunk at 1 bit per dimension by default.
+4. Each chunk's code is filed in a *posting*, a group of chunks whose vectors are close together (§3). The whole-document code is stored under the document's id.
+
+**Searching.**
+
+1. The query is embedded once, as a single vector, and cached for repeat queries (§6).
+2. **Pass 1** reads the postings nearest the query and scores every chunk in them from its short code. Each document scores by its best chunk, and the best 1,000 documents go on to Pass 2 (§4).
+3. **Pass 2** rescores those 1,000 documents from their more precise whole-document codes and returns the best 100.
+
+The split into two passes is a trade-off: Pass 1 has to look at many chunks, so it needs codes that are small and fast to score, while Pass 2 looks at few documents, so it can afford precise ones.
 
 ---
 
@@ -8,21 +31,21 @@ This document describes how semantic search works end to end: embedding generati
 
 ### Overview
 
-Minnal does **not** generate embeddings itself. It relies on an **external embedding service** and treats it as the sole source of vectors: minnal prepares payloads, the service returns embeddings, and minnal quantises and indexes them as-is.
+An embedding is a list of numbers (768 by default) that a model computes from a text, such that texts with similar meanings get vectors pointing in similar directions. minnal does **not** compute embeddings itself. It sends text to an **external embedding service** over HTTP and indexes the vectors that come back, as they are.
 
-> **Companion embedding service:** [minnal0021/embedding_service](https://github.com/minnal0021/embedding_service) is a reference implementation that serves two embedding models over HTTP — **gemma** (EmbeddingGemma-300M) and **qwen** (Qwen3-Embedding-8B) — the external dependency described here. Run it, then point `semantic_search.embedding_service_url` at it (default `http://localhost:8001`).
+> **Companion embedding service:** [minnal0021/embedding_service](https://github.com/minnal0021/embedding_service) is a reference implementation of the service described here. It serves two models over HTTP: **gemma** (EmbeddingGemma-300M) and **qwen** (Qwen3-Embedding-8B).
 
-The service is reached over **HTTP**. Its base URL is configured under `[semantic_search]` in the TOML config (`embedding_service_url`) and defaults to `http://localhost:8001`.
+The service's base URL is `embedding_service_url` under `[semantic_search]` in the config file (default `http://localhost:8001`).
 
-One service can load several models, so **minnal names the model on every request**. Each store chooses its model in its schema (`vector_index.embedding_model`, e.g. `gemma` or `qwen`; default `gemma`; lower-cased before use), and that name is sent as the `{model}` path segment of both embedding endpoints, so it decides which of the service's models embeds the text. The service answers 404 for a model it was not started with. Which build of a model sits behind a name (its quantisation, say) is still the service's choice.
+**Each store names its model.** One service can load several models, so minnal names the model on every request. Each store chooses its model in its schema (`vector_index.embedding_model`, for example `gemma` or `qwen`; default `gemma`; lower-cased before use). That name is sent as the `{model}` part of the request path, so it decides which of the service's models embeds the text. The service answers 404 for a model it was not started with. Which build of a model sits behind a name (its quantisation, for example) is the service's choice.
 
-Every stored vector of a store must come from the same model: the same text embeds to unrelated vectors under different models. That is why a store's model, dimension and chunking are fixed once semantic search is enabled. When a store enables semantic search, the API server embeds a probe text with the store's model and rejects the request (422) if the service does not serve the model or returns another dimension. A server can also restrict the models it accepts (`[[semantic_search.supported_models]]`, each with its dimension); without that list it accepts any model the service serves.
+**A store's model never changes.** The same text embeds to unrelated vectors under different models, so every stored vector of a store must come from the same model. That is why a store's model, dimension and chunking are fixed once semantic search is enabled. When a store enables semantic search, the API server embeds a probe text with the store's model and rejects the request (422) if the service does not serve that model, or returns vectors of another dimension. A server can also restrict the models it accepts (`[[semantic_search.supported_models]]`, each with its dimension); without that list it accepts any model the service serves.
 
 ### Service interface
 
-Each request carries a **`payloads` array of strings and returns one embedding per string**, so a single HTTP call can embed many strings at once. Minnal decides how many strings to send: chunking/tokenisation happens in minnal (`chunking/mod.rs`), not in the service, so the service never splits a string — it embeds exactly the strings it is given. To embed a whole text, minnal sends a `payloads` array with a single string — every query is exactly that, since queries are not chunked; to embed a chunked (sliding-window) document, it sends one string per chunk — all in the same request.
+Every request carries a list of strings, `payloads`, and the service returns one embedding per string, in the same order. minnal decides what the strings are: it does the chunking itself (`chunking/mod.rs`), and the service embeds exactly the strings it is given, never splitting one. A query is sent as a single string, because queries are not chunked. A document is sent as its whole text followed by one string per chunk, all in one request (§2).
 
-Two `POST` endpoints per model, identical in request/response shape, differing only in which side of the asymmetric model they target (documents are embedded differently from queries). `{model}` is the configured `model`:
+Each model has two endpoints with the same request and response shape. Embedding models of this kind treat documents and queries differently (they are *asymmetric*), so the endpoint says which kind of text is being sent. `{model}` is the store's `embedding_model`:
 
 | Method & path | Purpose |
 |---|---|
@@ -55,50 +78,61 @@ Two `POST` endpoints per model, identical in request/response shape, differing o
 |---|---|---|
 | `embeddings` | array of `f32` arrays | One vector per input payload, in the **same order** as `payloads`. Each vector must be L2-normalised and of length `dimensions`. |
 
-Minnal validates the response and errors if the number of returned embeddings differs from the number of payloads sent (`CountMismatch`), or if any vector's length differs from the requested `dimensions` (`DimensionMismatch`). A non-2xx answer becomes a `Status` error carrying the service's `detail` message — for an unknown model, `Unknown model 'foo'; available: gemma, qwen`. An empty `payloads` array short-circuits to an empty result with no HTTP request. Extra fields in the response JSON are ignored.
+minnal checks every response:
 
-A health endpoint is also expected: `GET {base_url}/healthcheck`, listing the loaded models and the state of each:
+- a different number of embeddings from the number of payloads sent is an error (`CountMismatch`);
+- a vector whose length differs from `dimensions` is an error (`DimensionMismatch`);
+- an answer other than 2xx becomes a `Status` error carrying the service's `detail` message, for an unknown model `Unknown model 'foo'; available: gemma, qwen`;
+- extra fields in the response are ignored.
+
+An empty `payloads` list returns an empty result without any request.
+
+The service must also answer `GET {base_url}/healthcheck`, listing its models and the state of each:
 
 ```json
 {"status": "healthy", "models": {"gemma": {"status": "ok", ...}, "qwen": {"status": "ok", ...}}}
 ```
 
-The service answers 503 while *any* of its models is still loading, so minnal judges only the configured model's entry: it must be present (`ModelNotServed` otherwise) with status `ok` (`ModelNotReady` otherwise). A response without a `models` map just has to be 2xx. Minnal probes this at startup, then embeds a probe text through both endpoints to check the dimension (see [Embedding service availability](#embedding-service-availability)).
+The service answers 503 while *any* of its models is still loading, so minnal looks only at the entry of the model it needs: the model must be listed (`ModelNotServed` otherwise) with status `ok` (`ModelNotReady` otherwise). A response without a `models` map only has to be 2xx. minnal calls this endpoint at startup, then embeds a probe text through both endpoints to check the dimension (see [Embedding service availability](#embedding-service-availability)).
 
 ### Embedding dimension
 
-Each store sets the embedding size in its schema (`vector_index.embedding_dim`, **default 768**), sent to the service as `dimensions` on every request. Nothing else has to match it: a store's IVF centres are fitted from its own vectors (see [§3](#3-dynamic-partitioning-the-ivf-index)), so a model of any dimension works without preparing a file. The rotation codes are computed in needs an even dimension of at least 8.
+Each store sets the size of its vectors in its schema (`vector_index.embedding_dim`, **default 768**), and minnal sends it as `dimensions` on every request. Nothing else has to match it: a store's postings are grown from its own vectors ([§3](#3-dynamic-partitioning-the-ivf-index)), so a model of any dimension works without preparing anything. The one constraint is that the dimension must be even and at least 8, because codes are computed in a rotated space that needs it (§2, *Random rotation*).
 
 ### Normalisation
 
-Every embedding returned by the service — both the **dense** whole-text vectors and the **sparse** per-chunk vectors — is expected to be **L2-normalised** (unit length) by the service. Minnal relies on this: downstream quantisation and the dot-product distance estimators assume unit vectors, so dot products can be treated as cosine similarity. Minnal does **not** re-normalise the embeddings it receives; producing unit-length vectors is the embedding service's responsibility.
+The service must return every embedding **L2-normalised** (of unit length), both whole-text and chunk vectors. minnal relies on it: the quantisation and the dot-product estimators assume unit vectors, so that a dot product is the cosine similarity. minnal does **not** normalise the vectors it receives.
 
 ---
 
 ## 2. Dual Quantisation (RaBitQ)
 
-Before storage, embeddings are compressed using **RaBitQ** (`quantisation/rabitq/mod.rs`). At index time, a **single embedding call** is made per document — one ordered payload list `[whole_text, chunk₀, chunk₁, …]` in one round trip — and the order-preserving response is split into two classes of quantised entry:
+Stored as they are, a 768-dimensional embedding takes about 3 KB (768 32-bit floats), and Pass 1 would have to read and score millions of them. minnal instead stores a short **code** for each vector, computed with **RaBitQ** (`quantisation/rabitq/mod.rs`).
+
+A code describes a vector's difference from a reference vector, its **centre**. That difference is called the *residual*. For a chunk, the centre is the centre of the posting the chunk is filed in (§3); for a whole document, it is the zero vector. The code keeps a few bits per dimension of the residual, plus a few numbers that let a search estimate the vector's dot product with the query straight from the code, with a known bound on the error. Fewer bits per dimension make a smaller code that is faster to score, and a coarser estimate.
+
+Each document gets two kinds of code, one for each pass of a search. Both come from a **single embedding request** per document: the worker sends the ordered list `[whole_text, chunk₀, chunk₁, …]`, and the service answers in the same order.
 
 ### MultiBit (dense, whole-document)
 
-1. A single embedding is obtained for the entire document text.
-2. It is quantised to 8 bits per dimension against a **zero centre**: the code depends on no IVF centre, so it never needs re-encoding when the partition changes, and one estimator scores every candidate.
+The first embedding in the answer is the whole document's. It is quantised to 8 bits per dimension (the `MultiBit` style): about 768 bytes at 768 dimensions instead of about 3 KB, a 4× reduction. It is stored in the **dense namespace** (`{ns}_dense_vector`) under the document's id, so Pass 2 can fetch it directly.
 
-The result is stored in the **dense namespace** (`{ns}_dense_vector`) keyed directly by `doc_id`. For 768-dimensional embeddings at 8 bits, each entry compresses from ~3 KB (f32) to ~768 bytes — a 4× reduction.
+Its centre is the **zero vector**, so the code depends on no posting. It never has to be re-encoded when the partition changes, and one estimator scores every candidate.
 
 ### Chunk codes (sparse, sliding-window chunks)
 
-1. The document text is split into overlapping chunks using a sliding window (`window_size`, `sliding_size`).
-2. The embedding service returns one embedding per chunk.
-3. Each chunk embedding is routed to its nearest IVF posting and quantised as a residual against that posting's centre, at the store's **Pass-1 width** (`vector_index.quantisation.pass1_bits`): **1 bit** per dimension by default (`SingleBit`, a sign per dimension), or **2 or 4 bits** (`BitPlanes`: the multi-bit quantiser's code stored as bit planes, plane `j` holding bit `j` of every dimension).
+The rest of the answer is the document's chunks. minnal splits the text into sentences and groups them into overlapping windows: `window_size` sentences per chunk (default 4), each window starting `sliding_size` sentences after the previous one (default 2). Each chunk's embedding is filed under its nearest posting (§3), and its residual against that posting's centre is quantised at the store's **Pass-1 width** (`vector_index.quantisation.pass1_bits`):
 
-The result is stored in the **sparse namespace** (`{ns}_sparse_vector`) under composite keys `[posting_id (4B BE) ‖ doc_id]`. For 768-dimensional embeddings a chunk code is 96 bytes at 1 bit (a 32× reduction versus f32), 192 at 2 bits and 384 at 4 bits. The width is chosen when semantic search is enabled and fixed after that; wider codes place chunks better and give Pass 1 a better candidate list, at the cost of search latency and storage ([§3.4](#34-parameters), *Choosing a Pass-1 width*).
+- **1 bit** per dimension by default (`SingleBit`: the sign of each dimension), 96 bytes at 768 dimensions, a 32× reduction;
+- or **2 or 4 bits** (`BitPlanes`: a multi-bit code stored as bit planes, plane `j` holding bit `j` of every dimension), 192 or 384 bytes.
 
-A third companion namespace, **`{ns}_sparse_vector_meta`**, records which postings hold each document's chunks, and how many. Delete and upsert use it to clean up stale composite keys, and each posting's size is counted from it when the partition loads; search never consults it.
+The codes are stored in the **sparse namespace** (`{ns}_sparse_vector`) under keys `posting_id (4 bytes, big-endian) ‖ doc_id`, so all of a posting's chunks sit together and are read with one prefix scan. The width is chosen when semantic search is enabled and fixed after that. Wider codes place chunks in the right posting more often and give Pass 1 a better candidate list, at a cost in search latency and storage ([§3.6](#36-parameters), *Choosing a Pass-1 width*).
+
+A third namespace, **`{ns}_sparse_vector_meta`**, records which postings hold each document's chunks, and how many. Deletes and updates use it to find the document's old chunk keys, and each posting's size is counted from it when the partition loads. Search never reads it.
 
 ### The `VectorIndex` struct
 
-All quantised entries share the same `VectorIndex` struct:
+Every code, of either kind, is stored as a `VectorIndex`:
 
 | Field | Purpose |
 |---|---|
@@ -110,33 +144,72 @@ All quantised entries share the same `VectorIndex` struct:
 | `error_bound` | Theoretical max deviation of estimated dot product from true dot product |
 | `quantisation_style` | `SingleBit` or `BitPlanes { number_of_bits }` (chunk codes), `MultiBit { number_of_bits }` (whole-document codes) |
 
-**Random rotation.** As in the RaBitQ paper, codes are computed in a randomly rotated space: before quantising, the residual is rotated by one orthogonal transform `P`, seeded per store (`vector_index.quantisation.rotation_seed`) (`semantic_search/quantisation/rotation.rs`, a fast Walsh–Hadamard-based rotation that handles 768 dimensions without padding), and each query is rotated once per search before it meets the codes. Rotation preserves inner products, so the estimators' formulas are unchanged; only their inputs are rotated. Cluster probing and the query-to-centroid term stay in the original space. The rotation is part of the stored format, so `embedding_dim` must be even and at least 8.
+### Random rotation
+
+A low-bit code estimates best when a residual's size is spread evenly over the dimensions. Some models concentrate it in a few dimensions (qwen does), which biases the estimate. So, as in the RaBitQ paper, codes are computed in a randomly rotated space, which spreads it out:
+
+- Before quantising, every residual is rotated by one orthogonal transform `P`, seeded per store (`vector_index.quantisation.rotation_seed`). It is a fast Walsh–Hadamard-based rotation (`quantisation/rotation.rs`) that handles 768 dimensions without padding.
+- Each query is rotated once per search, before it meets the codes.
+- A rotation preserves dot products, so the estimators' formulas are unchanged; only their inputs are rotated. Choosing the postings to read, and the dot product of the query with a centre, stay in the original space.
+
+The rotation is part of the stored format, which is why `embedding_dim` must be even and at least 8.
 
 ---
 
 ## 3. Dynamic Partitioning (the IVF index)
 
-Pass 1 of a search (§4) must not compare the query with every chunk in the store. Like most vector indexes, minnal divides the chunks into groups of nearby vectors and reads only the groups nearest the query. This is an **IVF** (inverted file) index. This section explains how a store builds those groups and keeps them in shape as documents are added and deleted, what can be tuned, and what each design choice trades away.
+Pass 1 of a search (§4) looks for the chunks nearest the query. Comparing the query with every chunk would be exact, but its cost grows with the store, and a store of a million documents holds several million chunks. Like most vector indexes, minnal avoids that by sorting the chunks into groups of nearby vectors ahead of time, and reading only the groups nearest the query at search time. An index built this way is called an **IVF** (inverted file) index.
 
-The design follows LIRE (Lightweight Incremental REbalancing), the update protocol of the SPFresh vector index (see [Acknowledgements](#acknowledgements)) with a few deliberate differences, listed in [§3.6](#36-where-minnal-differs-from-spfresh). The full study behind the numbers here (the simulations, every gate run and the rejected alternatives) is in [`Dynamic-RaBitQ-Index-Design.md`](Dynamic-RaBitQ-Index-Design.md).
+Searching such an index is simple. The hard part is keeping the groups good while documents are added and deleted, without stopping searches or writes. This section builds that up in order:
 
-### 3.1 Terms
+- the idea, and the terms the rest of the section uses (§3.1);
+- why every store makes its own groups (§3.2);
+- how the groups grow and shrink as documents arrive and leave (§3.3);
+- how a store can be regrouped in one go (§3.4);
+- how all of this stays correct through crashes and concurrent searches (§3.5).
 
-- **Chunk**: the **embedding** of one sliding-window piece of a document's text (§2, *Chunk codes*), stored as a code of 1, 2 or 4 bits per dimension (the store's Pass-1 width). In this section "chunk" always means that embedding, never the text: partitioning groups embeddings, and the text is not stored in the index. A document has one chunk per window, and its chunks can sit in different postings.
-- **Posting**: one group of chunks. Every chunk is in exactly one posting. A posting is stored as a key prefix: its chunks live under `posting_id ‖ doc_id` keys in `{ns}_sparse_vector`, so reading a posting is one prefix scan.
-- **Entry**: one such key. It holds all of one document's chunks in that posting. Search cost is counted in entries read.
-- **Centre**: a vector stored in the store's centre table (`{ns}_ivf_centres`). Each posting has a **routing centre**: new chunks go to the posting whose centre is nearest, and a query reads the postings nearest to it. Each chunk code is also encoded *against* a centre (it stores the chunk's difference from that centre); that is the code's `centre_id`.
-- **Target posting size** (`target_posting_size`, default 128 chunks): the size the partition aims for. A posting **splits** once it holds more than twice the target (the **split limit**, 256) and **merges** once it shrinks to `round(split limit × merge_ratio)` chunks or fewer (the **merge limit**, 22).
-- **Read share**: the entries a search reads as a share of all entries in the store. Partition quality is compared at equal read shares, because a partition can always find more by reading more.
-- **Recall@10**: the share of the true top 10 that a search returns, where the true top 10 is the same two-pass ranking computed exactly, on full-precision vectors, over every chunk. It measures what partitioning and probing lose. **nDCG** (normalised discounted cumulative gain) scores the final ranking against human relevance judgements.
+After those come the settings (§3.6), the trade-off behind each choice (§3.7), where minnal differs from the published design it follows (§3.8), and the endpoints for watching a partition (§3.9).
 
-### 3.2 Why each store builds its own partition
+The design follows LIRE (Lightweight Incremental REbalancing), the update protocol of the SPFresh vector index (see [Acknowledgements](#acknowledgements)). The study behind the numbers in this section (the simulations, every gate run and the alternatives that were rejected) is in [`Dynamic-RaBitQ-Index-Design.md`](Dynamic-RaBitQ-Index-Design.md).
 
-The groups must match the store's own text. A fixed set of centroids fitted on general text put 43% of SciFact's documents (a scientific-claims dataset) into one of 256 groups, so a query probing that group read nearly half the index. Smaller, on-topic postings find more of the right documents per entry read: in a simulation on FiQA (57,638 financial Q&A documents, 173,000 chunks), with the gemma model, recall@10 at 10,000 entries read was 0.975 with postings of target 128, 0.942 at target 1,024, and 0.811 with the general-purpose centroids.
+### 3.1 The idea: read only the nearest groups
 
-So no centroid file is prepared, shipped or loaded. Each store starts with one posting and grows its partition from its own vectors, without the embedding service and without keeping any float vectors.
+For Pass 1, a document is stored as a set of **chunks**: one embedding per sliding-window piece of its text (§2, *Chunk codes*), each compressed to a **code** of 1, 2 or 4 bits per dimension (the store's Pass-1 width). In this section "chunk" always means that embedding, never the text. The index groups embeddings and does not store the text.
 
-### 3.3 Overall design
+The groups are called **postings**. Every chunk is in exactly one posting, and the chunks of one document can be in different postings. Each posting has a **centre**: a vector that stands for the middle of its group, kept in the store's centre table (`{ns}_ivf_centres`). The centres are used twice:
+
+- **To file a new chunk.** A new chunk goes to the posting whose centre is nearest to it.
+- **To search.** A search measures the distance from the query to every posting's centre and reads only the nearest postings: the `max_probes` nearest (default 256), or every posting in a store that has fewer.
+
+Reading a posting is a scan of one key prefix, the posting's id as 4 big-endian bytes, because its chunks are stored under `posting_id ‖ doc_id` keys in `{ns}_sparse_vector`. Each such key is an **entry**, and it holds all of one document's chunks in that posting. Search cost is counted in entries read.
+
+The chunks nearest a query are usually in the postings whose centres are nearest to it, but not always. A chunk at the edge of its posting can be close to the query even though its posting's centre is not. So a search that reads fewer postings is faster but finds a little less. Two measures describe this trade-off:
+
+- **Read share** is the number of entries a search reads, as a share of all the entries in the store. Partitions are compared at equal read shares, because any partition finds more by reading more.
+- **Recall@10** is the share of the true top 10 that a search returns. The true top 10 is the same two-pass ranking computed exactly, on full-precision vectors, over every chunk, so recall@10 measures what partitioning and probing lose. **nDCG** (normalised discounted cumulative gain) measures something different: it scores the final ranking against human relevance judgements.
+
+The number of postings a search reads only bounds its work if postings stay about the same size. Each store therefore aims for a **target posting size** (`target_posting_size`, default 128 chunks):
+
+- a posting that grows past twice the target (the **split limit**, 256 chunks) is split in two;
+- a posting that shrinks to `round(split limit × merge_ratio)` chunks or fewer (the **merge limit**, 22 chunks) is merged into a neighbour.
+
+§3.3 explains both.
+
+Finding the nearest centres is an exact scan of all of them; nothing is pruned or approximated. Its cost is T × C × D (query vectors × postings × dimensions). Production sends one query vector, so the cost is one pass over the centres: about 9 µs at 256 postings, growing linearly with their number. `min_probes` (default 1) is a floor for a request that lowers `max_probes`. The number of entries in each posting is kept exactly in memory: it is loaded from `{ns}_sparse_vector_meta` at startup and updated by every write.
+
+### 3.2 Why each store grows its own partition
+
+Groups only help if they match the store's own text. One fixed set of 256 centres, fitted on general text, put 43% of SciFact's documents (a dataset of scientific claims) into a single group, so a query that read that group read nearly half the index. Postings fitted to the store, and kept small, find more of the right documents per entry read. In a simulation on FiQA (57,638 financial Q&A documents, 173,000 chunks, gemma model), recall@10 after reading 10,000 entries was:
+
+- 0.975 with postings of target 128;
+- 0.942 with target 1,024;
+- 0.811 with the general-purpose centres.
+
+So minnal prepares, ships and loads no centre file. A store starts with a single posting when it enables semantic search, and grows its partition from its own vectors as documents arrive. Growing needs neither the embedding service nor any stored float vectors, because it works from the codes the store already holds.
+
+### 3.3 Growing the partition: insert, split, reassign, merge
+
+The partition changes in four ways. Inserts happen as part of each write. Splits, reassignments and merges are done by a background **maintenance task**, which a write or delete wakes when it leaves a posting past one of the limits. A posting is *active* while it takes new chunks and is searched; a split or a merge *retires* it, as described below.
 
 ```
 enable semantic search
@@ -152,34 +225,131 @@ enable semantic search
  └──────────────────────────────────────────────────────────────┘
         │
         ▼
- optional, by hand: REBUILD (k-means over every stored code)
+ optional, by hand: REBUILD (k-means over every stored code, §3.4)
 ```
 
-**Insert.** A chunk's embedding is compared with every active posting's routing centre, filed under the nearest, and encoded against that posting's centre. If the posting is now over the split limit, the write wakes the maintenance task.
+**Insert.** A new chunk's embedding is compared with every active posting's centre and filed under the nearest. Its code is written *against* that centre, which means the code records the chunk's difference from the centre. If the chunk takes the posting past the split limit, the write wakes the maintenance task.
 
-**Split.** The maintenance task rebuilds an approximate vector for every chunk of the posting from its code (its *reconstruction*; finer at 2 and 4 bits), then divides the posting in two with balanced 2-means (two-group k-means with a penalty that keeps the halves of similar size). The two halves become new postings whose centres are the **means** of their members; the old posting is retired. If the smaller half would be at or under the merge limit, the split is refused and the posting stays whole until its contents change (see [§3.5](#35-design-choices-and-trade-offs)).
+**Split.** The store keeps only codes, not the original vectors, so maintenance works from approximations. It rebuilds an approximate vector for each chunk of the posting from its code: the chunk's *reconstruction*, which is closer to the original at 2 and 4 bits than at 1. It then divides the posting in two with balanced 2-means: k-means with two groups, plus a penalty that keeps the two halves of similar size. Each half becomes a new posting, centred on the **mean** of its chunks. The old posting is **retired**: it holds no chunks and is never searched again.
 
-**Reassign.** A split moves two centres, so some chunks nearby are now in the wrong posting. After each split, the task checks the chunks of the two halves and of the `reassign_range` (64) postings nearest the old centre. A chunk in one of the halves is a candidate if the old centre is nearer to it than its new one; a chunk in a neighbouring posting is a candidate if a new centre is nearer to it than both the old centre and its own posting's centre (SPFresh's two conditions). Each candidate moves to its nearest active posting, which may be where it already is.
+One exception: if the smaller half would be at or under the merge limit, the split is refused, and the posting stays whole until its contents change. Without this rule, the next merge would fold the small half straight back and the two would alternate (§3.7).
 
-**Merge.** Deletes and moves shrink postings. A posting at or under the merge limit is folded into the first of the 64 postings nearest its centre that has room (the two together stay under the split limit). The larger of the two is kept. A moved chunk that ends up farther from its new centre than its old one is routed again to its nearest posting.
+**Reassign.** A split replaces one centre with two, so some chunks nearby may now be nearer a centre other than their own posting's. After each split, maintenance checks the chunks of the two halves, and of the `reassign_range` (64) postings nearest the old centre, against SPFresh's two conditions:
+
+- a chunk in one of the halves is a candidate if the old centre was nearer to it than its new one;
+- a chunk in a neighbouring posting is a candidate if one of the new centres is nearer to it than both the old centre and its own posting's centre.
+
+Each candidate moves to its nearest active posting, which may be the one it is already in.
+
+**Merge.** Deletes and moves shrink postings. A posting at or under the merge limit is folded into the first of the 64 postings nearest its centre that has room, meaning the two together stay under the split limit. The larger of the two is kept, with its centre, and the smaller is retired. A chunk that would end up farther from the kept centre than from its old one is instead filed under its nearest posting.
+
+**A moved chunk keeps its code.** Splits, reassignments and merges all move chunks between postings, and a move changes only the chunk's key: which posting it is filed under. Its code stays as it was, and so does the centre the code was written against (the code's `centre_id`). Search decodes every code through its own `centre_id`, never through the posting it sits in. This has three consequences:
+
+- No maintenance step rewrites a code, or needs the document's text or the embedding service.
+- Errors do not build up: re-encoding an approximate code would add a second error on top of the first.
+- A moved code is a little less precise than a fresh one written against its new posting's centre would be. The partition endpoint reports this as *centre drift* (§3.9).
+- A retired posting's centre must stay stored as long as any code was written against it (§3.7, *Known limitation: centres are never removed*).
+
+Whole-document (Pass 2) codes are written against the zero vector (§2), so they never depend on the partition at all.
 
 ![Animated diagram of a store's dynamic partition in two dimensions: chunks are filed under the posting with the nearest centre; when the only posting passes the split limit, 2-means splits it in two and it is retired; a later split of one half lets LIRE's reassignment move a chunk of a neighbouring posting to the new centre that is now nearest to it; deletes shrink a posting to the merge limit and it is folded into the nearest posting with room. No move rewrites a code, so moved chunks keep the centre they were encoded against, and retired centres stay stored](../../../docs/ivf-split-merge.svg)
 
-**Rebuild** (by hand). `POST /admin/indices/{ns}/vector/rebuild` re-clusters the whole store: k-means over the reconstructions of every stored chunk (k-means++ on a 50,000-chunk sample, then 20 Lloyd iterations), with as many centres as there are active postings unless the request body sets `{"postings": n}`. Every chunk then moves to its nearest new posting, and ordinary maintenance splits whatever k-means left oversized. It makes no embedding calls and runs in the background (202; 409 while one is running).
+#### Reading the split-and-merge animation
+
+The animation above plays these rules on a small model of the real code, with the store shrunk so every chunk is visible:
+
+- 2 dimensions instead of 768, so each chunk is a point in a plane;
+- a split limit of 8 chunks and a merge limit of 2 (the defaults are 256 and 22).
+
+It loops through 13 steps of about 3 seconds each, and the caption under the plane describes the current step.
+
+**The plane, on the left.** Each dot is a chunk. Chunks never move in the plane. What changes is the posting a chunk is filed under, shown by its colour.
+
+- A coloured cross is a posting's centre. The tinted area around it is where a new chunk would be filed under that posting.
+- A **filled** dot's code was written against its own posting's centre.
+- A **hollow** dot has been moved since its code was written, so its code refers to a different centre.
+- A dashed ring marks the chunks moved in the current step.
+- A small grey × (labelled `c0`, `c1`) is the centre of a retired posting, kept because codes still refer to it.
+
+**The postings, on the right.** Each row is a posting, and its bar shows how many chunks it holds. The merge and split limits are the dashed lines. Under the rows are counters: active postings, retired postings, centres stored, chunk moves so far, and hollow chunks.
+
+What happens, step by step:
+
+- **Step 1: one posting.** The store starts with posting P0, whose centre is the zero vector.
+- **Steps 2–3: inserts.** Documents arrive. There is only one posting, so every chunk goes to P0, and every dot is filled because each code was written against P0's centre.
+- **Step 4: past the split limit.** The ninth chunk takes P0 over the split limit of 8, and the write wakes maintenance.
+- **Step 5: the first split.** 2-means divides P0's chunks into two groups, P1 on the right and P2 on the left, each centred on the mean of its chunks. P0 is retired, and its centre stays as `c0`.
+- **Step 6: nothing to reassign.** No chunk is nearer another posting's centre, so nothing moves. Every dot is now hollow: the split moved every chunk to a new posting, but each code still refers to `c0`.
+- **Steps 7–8: more inserts.** New chunks are filed under the nearest centre and written against it, so they are filled. One chunk at the top edge is only just nearer P2's centre than P1's. P1 passes the split limit again.
+- **Step 9: the second split.** P1 is divided into P3 (below) and P4 (above), and retired; its centre stays as `c1`.
+- **Step 10: reassign moves a chunk.** The edge chunk filed under P2 is now nearer P4's new centre than both P1's old centre and P2's own centre. That is the second reassign condition, so the chunk moves from P2 to P4.
+- **Step 11: deletes.** Documents are deleted, and P3 shrinks to 2 chunks, the merge limit.
+- **Step 12: merge.** P3 is folded into P4, the nearest posting with room (2 + 5 is under 8). P4 is the larger, so it keeps its centre, and P3 is retired.
+- **Step 13: the end state.** Three active postings serve searches. The retired postings hold nothing and are never read, but their centres stay stored because the hollow chunks' codes still refer to them.
+
+### 3.4 Rebuilding the partition
+
+A posting's centre is set when the posting is created, from the chunks it holds at that moment, and it never moves afterwards. Chunks that arrive later are filed under whichever centre is nearest, even when no centre is near them. So a partition grown one split at a time can trail one fitted to all of its chunks at once, especially when topics arrive one after another. A search that reads the same number of postings then finds fewer of its nearest chunks.
+
+A **rebuild** regroups the whole store in one operation. `POST /admin/indices/{ns}/vector/rebuild` starts it as a background index job; it answers 202, or 409 while another vector job of the store is running. It makes no embedding calls, and it goes through four steps:
+
+1. **Plan.** k-means fits new centres to the reconstructions of every stored chunk: k-means++ on a sample of 50,000 chunks, then 20 Lloyd iterations. It fits as many centres as there are active postings, unless the request body sets `{"postings": n}`.
+2. **Publish.** One new, empty posting per centre goes live, and the old postings are marked *draining*. New chunks now go to the new postings.
+3. **Copy.** Every chunk is copied to the new posting whose centre is nearest. As with any move, its code is not rewritten.
+4. **Retire.** Once the copies are durable, the originals are deleted and the old postings are retired. Their centres stay stored.
+
+Ordinary maintenance then splits any posting that k-means left over the split limit.
+
+A rebuild never runs by itself. To see whether one helps, run a recall check (§3.9) before and after it, with the same seed. Don't use centre drift to decide: a rebuild raises it, because every chunk ends up in a posting whose centre its code was not written against.
 
 ![Animated diagram of a rebuild in two dimensions: a partition grown one split at a time has centres that were fixed before later chunks arrived, so a search that reads one posting finds only one of its query's three nearest chunks; the rebuild fits new centres with k-means over every chunk's code, publishes new empty postings while the old ones drain, copies every chunk to its nearest new posting without rewriting its code, and retires the old postings while keeping their centres; the same search then finds all three nearest chunks](../../../docs/ivf-rebuild.svg)
 
-**Codes keep their centre.** A moved chunk changes only its key: its code and its `centre_id` stay as they were, and search decodes every code through its own `centre_id`, never through the posting it is filed under. So no maintenance step re-encodes anything or needs the original text. Whole-document (Pass 2) codes are encoded against the zero vector (§2), so they never depend on the partition at all.
+#### Reading the rebuild animation
 
-**Crash safety and concurrency.** The store has no multi-key transactions, so every operation is written as a plan in a WAL-backed journal (`{ns}_ivf_journal`) and carried out as single-key writes that are safe to repeat: create the new postings, copy each document's chunks to their destination, make the copies durable, then delete the originals and retire the old posting. Every per-document write of an operation (the copies, each document's meta, the deletes of the originals) goes to the vector index WAL, and each batch of 16 documents is made durable with one fsync of it before the batch's documents are unlocked. The copies are durable before the journal says the copy step is done (the *barrier*), so no original is deleted while its copy could still be lost. The vector index WAL keeps writes in the order they were made across namespaces (whatever a crash keeps of it is a prefix), so a document's meta change always survives with, or without, the key change after it, never the other way round. Before anything uses a store's partition (a write, a search, a delete, a rebuild), recovery finishes every operation that had published its new postings and abandons one that had not; a maintenance error makes the next user recover again. Searches and writes carry on during maintenance and never wait for it: each enters the store's routing epoch while it chooses postings and reads or writes them, and maintenance, after publishing a new snapshot of the partition (and before deleting any original), waits only for the searches and writes that entered before. Dropping a store or its vector index first stops its maintenance and waits for the operation in progress. During a move a chunk may briefly sit in two postings; MaxSim (§4) takes each document's best chunk, so a duplicate changes no score.
+This animation uses the same model and the same marks as the split-and-merge animation in §3.3. It adds a search:
 
-**Who runs it.** One maintenance task per process serves every store, at most `[semantic_search.maintenance] threads` (default 2) stores at a time and never one store twice. The 2-means runs on the blocking thread pool, and a rebuild's k-means on a pool of its own (`rebuild_threads`, 1 or 2), never on the pool that search scoring uses. Per-document moves run in batches of 16 documents, one batch at a time, because a batch holds those documents' write locks and every write to them waits.
+- The **◇** is a query.
+- Its 3 nearest chunks are ringed.
+- The posting the search reads is outlined. In this model a search reads only 1 posting, the one whose centre is nearest the query (the default is 256).
+- The **query finds** counter on the right shows how many of the 3 nearest chunks are in the postings the search reads.
 
-**Probing at search time.** Pass 1 computes the distance from the query to **every** active posting's routing centre (nothing is pruned), then reads the `max_probes` nearest (default 256), or every posting of a store with fewer. `min_probes` (default 1) is a floor for a request that lowers `max_probes`. Splits and merges keep every posting between the merge and split limits, so the number of postings read bounds the entries read. The cost is T × C × D (query vectors × postings × dimensions); production sends one query vector, so it is one scan of the centres: about 9 µs at 256 postings, growing linearly with their number. Entry counts per posting are kept exactly in memory, loaded from `{ns}_sparse_vector_meta` at startup and updated by every write.
+New centres that k-means has planned, but no posting uses yet, are drawn as dashed crosses. A posting being emptied by the rebuild is marked *draining* in its row. The animation loops through 8 steps of about 3 seconds each.
 
-### 3.4 Parameters
+- **Step 1: a grown partition.** Three groups of chunks arrived one group at a time, and the ordinary rules of §3.3 grew three postings for them: P1, P3 and P4 (P0 and P2 were retired by earlier splits). Each centre was fixed when its posting was created, so the centres no longer sit in the middle of their groups. P4's centre, for example, sits at the top of its chunks, close to P3's.
+- **Step 2: the search misses chunks.** The query's nearest centre is P4's, so the search reads P4. Only 1 of the query's 3 nearest chunks is in P4; the other two are in P3, which the search does not read. The counter shows 1 of 3.
+- **Step 3: plan.** k-means over every chunk's code fits 3 new centres, the dashed crosses. Nothing has moved yet.
+- **Step 4: publish.** Three new postings, P5, P6 and P7, start empty, and P1, P3 and P4 are draining. From now on, new chunks go to the new postings.
+- **Step 5: copy.** Every chunk is copied to the new posting whose centre is nearest, so every dot is ringed as moved and the move counter reaches 21. No code is rewritten, so every chunk is now hollow.
+- **Step 6: retire.** The old postings are retired. Their centres stay stored, so the store now keeps 8 centres for 3 active postings.
+- **Step 7: the search again.** The same search still reads only the posting nearest its query, and now finds all 3 of its nearest chunks.
+- **Step 8: the end state.** The rebuild changed which posting holds each chunk, so searches find more. It rewrote no code, so centre drift went up. A recall check is what measures whether a rebuild helped.
+
+### 3.5 Staying correct through crashes and concurrent work
+
+A split, merge or rebuild changes many keys, and the store has no multi-key transactions. Three mechanisms keep the partition correct regardless.
+
+**A journal makes every operation finishable.** Before changing anything, maintenance writes the operation's plan to a WAL-backed journal (`{ns}_ivf_journal`). It then carries the plan out as single-key writes that are safe to repeat, in a fixed order:
+
+1. create the new postings;
+2. copy each document's chunks to their destination;
+3. make the copies durable (the *barrier*);
+4. delete the originals and retire the old postings.
+
+Before anything uses a store's partition (a write, a search, a delete or a rebuild), recovery reads the journal. It finishes every operation that had already published its new postings, and abandons any that had not. A maintenance error makes the next user of the partition run recovery again.
+
+**Copies are durable before any original goes.** Every per-document write of an operation goes to the vector index WAL: the copies, each document's meta, and the deletes of the originals. Each batch of 16 documents is made durable with one fsync of that log before the batch's documents are unlocked. The journal records the copy step as done only after that barrier, so no original is deleted while its copy could still be lost. The vector index WAL also keeps writes in the order they were made, across namespaces, and what survives a crash is always a prefix of it. So if a document's key change survives a crash, the meta change written before it survives too.
+
+**Searches and writes never wait for maintenance.** Each search and each write enters the store's *routing epoch* while it chooses postings and reads or writes them. Entering never waits. When maintenance publishes a new version of the partition, and again before it deletes any original, it waits only for the searches and writes that entered before; new ones go ahead. During a move, a chunk may be in two postings for a short time. MaxSim (§4) keeps each document's best chunk, so a duplicate changes no score.
+
+Dropping a store or its vector index first stops the store's maintenance and waits for the operation in progress.
+
+**Who runs maintenance.** One maintenance task per process serves every store. It works on at most `[semantic_search.maintenance] threads` stores at a time (default 2), and never on one store twice at once. The 2-means runs on the blocking thread pool, and a rebuild's k-means on a pool of its own (`rebuild_threads`, 1 or 2). Neither ever runs on the pool that search scoring uses. Per-document moves run in batches of 16 documents, one batch at a time, because a batch holds those documents' write locks and every write to them waits.
+
+### 3.6 Parameters
 
 Every store owns its partition settings: they are copied into its schema (`vector_index.maintenance` and `vector_index.search`) when it enables semantic search, from the server's `[semantic_search.maintenance]` and `[semantic_search.search_defaults]` (or the built-in defaults). A later change to the server config affects only stores enabled afterwards. A store's search settings can be changed later and overridden per request.
+
+The settings fall into three groups: how large postings are (`target_posting_size`, `merge_ratio`), how maintenance moves chunks (`reassign_range`, `skip_uncertain_moves` and the `split_*` settings of balanced 2-means), and how many postings a search reads (`search.*`).
 
 | Setting | Default | Allowed | What it controls |
 |---|---|---|---|
@@ -212,7 +382,7 @@ default 256 probes, gemma / qwen:
 |---|---:|---:|---:|
 | Chunks in their nearest posting (grown / after a rebuild) | 90–91% / 91–92% | 94–95% / 96–97% | 97–98% / 99% |
 | Pass-1 recall (exact top 1,000 among Pass 1's 1,000) | 0.82 / 0.84 | 0.91 / 0.92 | 0.95 / 0.96 |
-| ANN recall@100 | 0.986 / 0.988 | 0.988 / 0.991 | 0.989 / 0.991 |
+| ANN recall@100 (recall, as in §3.1, over the top 100) | 0.986 / 0.988 | 0.988 / 0.991 | 0.989 / 0.991 |
 | nDCG@10 | 0.476 / 0.592 | 0.475 / 0.592 | 0.474 / 0.592 |
 | Search p50 | 4.1 ms | 3.9 ms | 4.3 ms |
 | Search p50 at 512 probes | 5.7–5.9 ms | 5.9 ms | 7.0 ms |
@@ -229,12 +399,14 @@ Pass 2 rescores the candidates and recovers what a coarse Pass 1 ranks low. So:
 | **4** | Placement matters most: near-duplicate or entity matching, short records whose chunk and document are nearly the same text, stores where misplaced chunks cost many extra probes. +4–5% search latency at 256 probes (+20% at 512), 3× Pass-1 storage, +20% indexing time |
 
 Since the width is fixed, try it on a sample: build a test store at each width
-and compare the recall check (§3.7) and search latency at the store's
+and compare the recall check (§3.9) and search latency at the store's
 `max_probes`. The full measurements are in
 [`Pass1-Latency-And-Code-Width-Design.md`](Pass1-Latency-And-Code-Width-Design.md),
 *Part B as built*.
 
-### 3.5 Design choices and trade-offs
+### 3.7 Design choices and trade-offs
+
+Each row below is one design choice: what it buys, and what it costs. Recall differences are given in points of recall@10 (0.01 is one point), compared at the same read share (§3.1).
 
 Measured on SciFact (5,183 documents, about 23,000 chunks) and FiQA, with the gemma and qwen embedding models, in three insertion orders (file order, random order, and topic by topic). "Static k-means" is a partition fitted once on all the full-precision vectors, with the same number of postings: a strong fixed baseline.
 
@@ -250,13 +422,15 @@ Measured on SciFact (5,183 documents, about 23,000 chunks) and FiQA, with the ge
 | **Eager merges**, with refused splits | A small posting is merged as soon as it appears, instead of costing a probe on every query that reaches it | Needs the refused-split rule: on SciFact, 2-means split a 262-chunk posting into 259 and 3, the merge sent the 3 back, and the two alternated about 900 times in one pass. A refused posting stays a little over the split limit until its contents change |
 | **Error-bound gate off** by default | Keeps recall when topics arrive one at a time | On, it saves 12–17% of key moves for up to 0.9 points of recall@10 at a 1% read |
 | **Exact scan of every centre** at search and maintenance time | No approximation in the most recall-sensitive step; microseconds at thousands of postings | Linear in the number of postings: at about 100,000 postings (roughly 17 million chunks at FiQA's average posting size) the centres would need an index of their own |
-| **Rebuild only by hand** | A rebuild never runs unasked; it costs FiQA 143–151 s on 2 threads | A grown partition can trail a fresh k-means. A rebuild gained up to 4.4 points of recall@10 at a 1% read share and up to 1.3 at 5%; at the default setting nDCG did not change in any run. Use the recall check (§3.7) before and after to see whether it helped |
+| **Rebuild only by hand** | A rebuild never runs unasked; it costs FiQA 143–151 s on 2 threads | A grown partition can trail a fresh k-means. A rebuild gained up to 4.4 points of recall@10 at a 1% read share and up to 1.3 at 5%; at the default setting nDCG did not change in any run. Use the recall check (§3.9) before and after to see whether it helped |
 
 Deletes do not wear the partition down. Deleting half the documents at random, or whole topics, left FiQA within ±0.8 points of what the partition reached before the deletes. **Known limitation:** SciFact with qwen, after half of its topics were deleted, lost 2.5 points; a small store (87 postings left) is the worst case.
 
 **Known limitation: centres are never removed.** Because codes keep their centre, a centre stays in use as long as any code encoded against it exists, and minnal does not yet remove centres that no code uses any more. Every split adds two and every rebuild adds one per posting. Searches and partition updates do not get slower as they accumulate (a search prepares only the centres its codes use), but each costs about 6 KB of memory at 768 dimensions: about 12 MB for a FiQA-sized store, more for a long-lived store under heavy update or delete churn. Removing unused centres during a rebuild is designed but not built (design doc, *Known limitation: centres are never collected*).
 
-### 3.6 Where minnal differs from SPFresh
+### 3.8 Where minnal differs from SPFresh
+
+Each row is a rule of SPFresh, or of SPTAG, its reference implementation, that minnal changes, and the reason.
 
 | SPFresh | minnal | Why |
 |---|---|---|
@@ -270,7 +444,9 @@ Deletes do not wear the partition down. Deleting half the documents at random, o
 | A moved vector keeps its value | A moved code keeps its `centre_id`; only its key changes | Re-encoding a code compounds its error |
 | — | Optional error-bound gate on move decisions | Uses the `error_bound` every code already stores |
 
-### 3.7 Watching the partition
+### 3.9 Watching the partition
+
+These endpoints show the state of a store's partition, and let you judge whether a rebuild would help.
 
 | Endpoint | Shows |
 |---|---|
@@ -287,115 +463,82 @@ Use the recall check, not centre drift, to decide on a rebuild. Drift measures h
 
 ## 4. Two-Pass Search Execution
 
-`service/mod.rs` implements a two-pass ANN search:
-
-```
-Raw query text
-  → embedding cache lookup (system_qemb_cache TTL namespace)
-  → on miss: embed_query — ONE POST to {base_url}/embedding/{model}/query
-       · payload[0]: whole query → 1 embedding q
-                     (Pass 2 dense vector AND Pass 1's single MaxSim vector;
-                      queries are not chunked)
-  → cache it (TTL configurable; default 1 day)
-
-Pass 1 — Sparse (chunk codes, 1, 2 or 4 bits), ColBERT MaxSim over document chunks:
-  rank every posting by the distance of q to its routing centre; take the
-    max_probes nearest
-    (several query vectors → union of their posting sets)
-  scan_sparse_clusters_batch(probed ids)        ← one LSM pass per layer for all
-                                                  probed clusters, then one value-log
-                                                  pread per entry
-  ── SCORING_GATE permit (see "Concurrency" below) ──
-  flatten every probed entry (cluster, d, chunks) into one list
-  for each entry (rayon parallel over ENTRIES, not clusters):
-    apply doc_filter (RoaringBitmap predicate) — skip if fails
-    row[entry][i] = max_j Pass1Estimator(q_i, d_j)   ← best chunk in this entry
-  sort kept entry indices by doc_id; for each run of one document's entries:
-    per_vector_max[i] = max over the run of row[entry][i]
-    S(q, d) = Σ_i per_vector_max[i]              (= max_j ⟨q, d_j⟩ for one vector)
-  select_nth_unstable → keep first_pass_sparse_search_top_k (unordered)
-  ── release permit; free the scanned entries on the blocking pool ──
-
-Pass 2 — Dense (MultiBit):
-  get_dense_entries_batch(candidate doc_ids)    ← one batch read
-  ── SCORING_GATE permit ──
-  for each candidate (rayon parallel):
-    score with MultiBitQuanDotProductEstimator (zero centre) against the single
-      whole-query dense embedding
-  build top-k min-heap
-  return sorted descending
-```
-
-### Where a query's time goes
-
-Almost all of a warm query's time goes into Pass 1's sparse scan: reading each
-probed posting from the LSM layers (in parallel, by groups of postings), then
-reading the entries' values from the value log (one read covers a run of
-adjacent entries, and a posting's entries are mostly adjacent), then decoding
-and scoring. Pass 2 is small and roughly fixed, since it re-scores a
-capped candidate set. So latency follows **how many sparse entries the probed
-postings hold**, which `max_probes` caps, times the bytes per entry, which
-the Pass-1 width sets. On FiQA (57,638 documents,
-173,000 chunks, about 960 postings) with the default of 256 postings, a search
-reads 28% of the entries and takes about 4.1 ms, excluding the embedding call,
-within 0.001 nDCG of a full read at every cutoff from 10 to 100.
-
-That makes small, on-topic postings the main lever: they find more of the right
-documents per entry read. Centroids fitted on general text, rather than on the
-store's own vectors, put most of a specialist corpus in a few clusters (43% of
-SciFact's documents fell in one of 256), so each probe read a large share of the
-index. That is why every store builds its own partition (§3).
-
-### Concurrency
-
-Pass 1 and Pass 2 each score in parallel on rayon's global pool, which every
-concurrent search shares. A rayon worker waiting inside a `join` can steal
-another search's job and cannot return to its own search until that one
-finishes; under steady load those nestings pile up and requests stall.
-`SCORING_GATE` allows at most 4 scoring sections at a time, process-wide, and
-admits waiters in FIFO order, so a search can be stuck behind at most three
-others. Without a bound, p99 latency on FiQA with 32 concurrent clients was
-9.7 s. With 4, it is 77–85 ms over REST, and no request took over 222 ms even
-at 64 clients. Four is where throughput stops rising: from 16 clients up it
-serves 13–21% more queries per second than 2, and 8 serves at most 2.4% more
-than 4. Rules for changing it are in `CLAUDE.md` → *Concurrency: the scoring gate*.
+A search embeds its query once, then narrows the store down in two passes (`service/mod.rs`). Pass 1 scores the chunks of the nearest postings from their short codes and keeps the best `first_pass_top_k` documents (default 1,000). Pass 2 rescores those documents from their whole-document codes and returns the best `top_k` (default 100). This section first explains why the work is split this way, then follows a query through both passes.
 
 ### Why two passes?
 
-- **Chunk codes** are compact (1 bit per dimension by default) and cluster-contiguous in storage, making prefix-scan over a cluster fast. The 1-bit score is coarse but sufficient to narrow the candidate set from millions to ~1000; 2- and 4-bit codes rank those candidates better at a higher scan cost (§3.4, *Choosing a Pass-1 width*).
-- **MultiBit** entries are stored directly by `doc_id` for O(1) lookup, and their higher-precision scores produce final ranked results with low quantisation error.
+Pass 1 has to consider a large share of the store, so it works on the chunk codes. At 1 bit per dimension they are small, and a posting's codes are stored together, so each posting is read with one prefix scan. Their scores are coarse, but good enough to narrow millions of chunks down to about 1,000 candidate documents. 2- and 4-bit codes rank those candidates better, at a higher scan cost (§3.6, *Choosing a Pass-1 width*).
+
+Pass 2 only needs the candidates. It fetches their whole-document codes by document id, and their 8 bits per dimension give the final ranking a low quantisation error.
+
+### Following a query
+
+1. **Embed the query.** minnal looks the query up in the query-embedding cache (§6). On a miss, it sends one request to `/embedding/{model}/query` with the whole query as its only payload, and caches the result. That one vector, `q`, serves both passes; queries are not chunked.
+2. **Choose the postings.** Pass 1 measures the distance from `q` to every active posting's centre and takes the `max_probes` nearest (§3.1).
+3. **Read them.** `scan_sparse_clusters_batch` reads every chosen posting in one call: the storage engine scans their 4-byte prefixes in parallel, by runs of neighbouring postings, and the value log reads each run of adjacent entries with one `pread`.
+4. **Score the chunks.** Holding a scoring permit (*Concurrency*, below), Pass 1 scores the entries in parallel. It splits the work by entries, not postings, because postings vary in size. For each entry it skips a document the filter rejects (*Predicate filtering*, below), estimates each chunk's dot product with `q` from its code, and keeps the entry's best chunk. Entries are scored where the scan left them, without copying.
+5. **Group by document.** A document's chunks can sit in several of the postings read. Pass 1 sorts the kept entries by document id and gives each document its best score (*ColBERT MaxSim*, below). It keeps the best `first_pass_top_k` documents, in no particular order, since Pass 2 reorders them. Then it releases its permit and drops the scanned data.
+6. **Rescore the candidates.** Pass 2 fetches every candidate's whole-document code in one batch read. Holding a permit again, it scores each against `q` in parallel and returns the best `top_k`, best first.
 
 ### ColBERT MaxSim aggregation (Pass 1)
 
-Pass 1 uses **ColBERT MaxSim** to aggregate scores across query vectors and document chunks:
+Pass 1 combines a document's chunk scores with **ColBERT MaxSim**, which in general allows several query vectors:
 
 ```
 S(q, d) = Σ_i  max_j ⟨q_i, d_j⟩
 ```
 
-where `i` iterates over query vectors and `j` over document chunks. For each query vector, the best-matching chunk of the document wins (inner `max`); those per-vector bests are then **summed** (outer `Σ`).
+Here `i` runs over the query vectors and `j` over the document's chunks. For each query vector, the document's best-matching chunk counts (the inner `max`), and those bests are added up (the outer `Σ`).
 
-**In production there is one query vector** — the whole-query embedding — so this reduces to `S(q, d) = max_j ⟨q, d_j⟩`: a document scores by its single best-matching chunk. `search()` keeps the general `Σ_i` form, which would let a document score by matching several query fragments. Splitting queries that way was evaluated on BEIR (`query-embedding-report.md`) and lost: 4-word fragments carry little meaning on their own and, with a tight first-pass cut, let relevant documents drop out (ArguAna candidate recall 0.870 against 0.991 for the whole query), while costing 96 query vectors and 171 probed clusters per query against 1 and 32. Sentence-sized query chunks matched the whole query on quality at extra cost. So queries are not chunked.
+**In production there is one query vector**, the whole-query embedding, so the formula reduces to `S(q, d) = max_j ⟨q, d_j⟩`: a document scores by its single best-matching chunk.
 
-Chunks whose cluster is not probed contribute **0** to their query vector's term (rather than −∞), so documents are never penalised for having chunks in far-away clusters.
+`search()` keeps the general form, which would let a document score by matching several fragments of the query. Splitting queries into fragments was evaluated on BEIR (`query-embedding-report.md`) and lost:
+
+- 4-word fragments carry little meaning on their own, and with a tight first-pass cut they let relevant documents drop out (ArguAna candidate recall 0.870, against 0.991 for the whole query);
+- they cost 96 query vectors and 171 probed clusters per query, against 1 and 32;
+- sentence-sized query chunks matched the whole query on quality, at extra cost.
+
+So queries are not chunked.
+
+A chunk in a posting that was not read contributes **0** to its query vector's term, rather than −∞, so a document is never penalised for having chunks in far-away postings.
 
 ### Dense re-ranking (Pass 2)
 
-Pass 2 scores each candidate against a **single whole-query dense embedding** — symmetric with the document's whole-text dense vector. There is no aggregation across multiple query vectors: each `doc_id` is scored once by one `MultiBitQuanDotProductEstimator`, so each document appears exactly once in the final output.
+Pass 2 scores each candidate against the **single whole-query embedding**, which mirrors the document's single whole-text embedding. There is nothing to combine: each document is scored once by one `MultiBitQuanDotProductEstimator`, so each appears exactly once in the results.
 
 ### Predicate filtering
 
-`doc_filter` is an optional closure `Fn(&[u8]) -> bool` applied **only in Pass 1**, per document, before scoring. Documents that fail the filter are excluded from both passes. Pass 2 operates on the already-filtered `sparse_ranked` list and never re-evaluates the predicate.
+A filtered semantic search (`POST /stores/{ns}/semantic-search/filtered`) combines "semantically similar to X" with a condition on fields, such as "`status = 'active'`". The field index evaluates the condition first, and the search receives a membership test, `doc_filter`, an optional closure `Fn(&[u8]) -> bool`.
 
-This is how filtered semantic search (`POST /stores/{ns}/semantic-search/filtered`) works: it evaluates the index predicate and passes a membership check as the `doc_filter` closure. That combines "semantically similar to X" with "and `status = 'active'`" in one query, with predicate evaluation kept outside the vector pipeline. Because the check runs in Pass 1, before top-k selection, it is a **pre-filter**: a selective predicate still gets up to `top_k` matching results, rather than whatever survives of an unfiltered top k.
+Pass 1 applies `doc_filter` to each entry before scoring it, so a document that fails the test is never scored and never reaches Pass 2, which does not test it again. Because the test runs before the top `first_pass_top_k` are chosen, it is a **pre-filter**: a selective condition still gets up to `top_k` matching results, rather than whatever survives of an unfiltered top 100.
 
-The predicate's matches are kept as the field index's row bitmap. Only when they are few (up to 10,000 rows) are they turned into a set of document keys, the cheapest test per candidate. A broader predicate would otherwise cost one key lookup and allocation per match on every request, before the search starts. Instead, each scanned chunk's document key is turned into its row id and tested against the bitmap. For a `u64` store the row id is the key itself, so there is no lookup; other stores look the key up in the row map.
+How the test is built depends on how many documents match:
+
+- **Up to 10,000 matches:** they are turned into a set of document keys, the cheapest test per candidate.
+- **More:** the matches stay the field index's row bitmap, since building a key set would cost a lookup and an allocation per match on every request, before the search starts. Each scanned chunk's document key is turned into its row id and tested against the bitmap. In a `u64` store the row id is the key itself, so there is no lookup; other stores look the key up in the row map.
+
+### Where a query's time goes
+
+Almost all of a warm query's time goes into Pass 1's scan: reading the chosen postings from the storage engine, reading their entries from the value log, then decoding and scoring them. Pass 2 is small and roughly fixed, because it rescores a capped number of candidates. So a search's latency follows the number of entries in the postings it reads, which `max_probes` caps, times the bytes per entry, which the Pass-1 width sets.
+
+On FiQA (57,638 documents, 173,000 chunks, about 960 postings) at the default of 256 postings, a search reads 28% of the entries and takes about 4.1 ms, not counting the embedding call. Its results are within 0.001 nDCG of reading every posting, at every cutoff from 10 to 100. Small postings that fit the store's own text are therefore the main lever on latency (§3.2).
+
+### Concurrency
+
+Both passes score in parallel on rayon's global thread pool, which every concurrent search shares. That sharing has a hazard: a rayon worker waiting inside a `join` can pick up another search's job, and cannot return to its own search until that one finishes. Under steady load such nestings pile up, and requests stall.
+
+`SCORING_GATE` prevents this. It allows at most 4 scoring sections at a time across the process and admits waiters in arrival order, so a search can be stuck behind at most three others. On FiQA with 32 concurrent clients:
+
+- without a bound, p99 latency was 9.7 s;
+- with 4 permits it is 77–85 ms over REST, and no request took over 222 ms even at 64 clients.
+
+Four is where throughput stops rising: from 16 clients up it serves 13–21% more queries per second than 2, and 8 serves at most 2.4% more than 4. The rules for changing it are in `minnal_db/src/semantic_search/CLAUDE.md` → *Concurrency: the scoring gate*.
 
 ---
 
 ## 5. Storage Layout
 
-Companion KVStore namespaces per semantic-search-enabled store (`vector_kv/mod.rs`):
+A store with semantic search keeps its vectors and its partition in companion namespaces beside its documents (`vector_kv/mod.rs`). `{ns}` is the store's name:
 
 | Namespace | Key | Value |
 |---|---|---|
@@ -406,63 +549,97 @@ Companion KVStore namespaces per semantic-search-enabled store (`vector_kv/mod.r
 | `{ns}_ivf_postings` | `posting_id (4B BE)` | routing centre, `centre_id`, state (`Active`, `Draining`, `Retired`), parent, origin |
 | `{ns}_ivf_journal` | operation id (8B BE) | a maintenance operation in progress (split, reassignment, merge, rebuild) |
 
-`_sparse_vector` uses a composite key with a posting prefix so a `scan_prefix(posting_id)` efficiently retrieves all chunk codes in a posting. `_sparse_vector_meta` is a reverse lookup used to find and delete stale sparse keys when a document is updated or deleted, and its chunk counts give each posting's exact size; its text hash records which text the vectors came from. `_dense_vector` is keyed directly by `doc_id` for O(1) fetch in Pass 2. The three `_ivf_` namespaces hold the store's partition and are WAL-backed: unlike codes, they cannot be regenerated by re-embedding.
+Why each is keyed as it is:
+
+- **`_sparse_vector`** keys start with the posting id, so one posting's codes are one key prefix (§3.1).
+- **`_sparse_vector_meta`** is the way back from a document to its chunk keys: an update or delete reads it to find and delete the document's old keys. Its chunk counts give each posting's exact size, and its text hash records which text the vectors came from.
+- **`_dense_vector`** is keyed by document id, so Pass 2 fetches a candidate's code directly.
+- **The three `_ivf_` namespaces** hold the store's partition. They are WAL-backed because, unlike the codes, they cannot be regenerated by embedding the documents again.
 
 ---
 
 ## 6. Query Embedding Cache
 
-Query embeddings are cached in a system-wide TTL namespace `system_qemb_cache` shared across all doc-store namespaces. Keys are the model name, a NUL byte, then the UTF-8 query string, so switching `model` never serves the previous model's vectors; values are packed big-endian `f32` vectors. The TTL is **configurable** via `[semantic_search] query_embedding_cache_ttl_secs` and **defaults to 1 day** (86400 s) — once it elapses, stale entries are evicted automatically by the TTL worker. Cache misses fall back to the embedding service transparently.
+Embedding a query is a network call, so query embeddings are cached in the TTL namespace `system_qemb_cache`, shared by every store. A key is the model name, a zero byte, the dimension (4 bytes, big-endian), then the query text, so stores that use different models, or one model at two dimensions, never share a query's vector. The value is the vector's floats, big-endian. Entries expire after `[semantic_search] query_embedding_cache_ttl_secs` (default 86,400 s, one day), and the TTL worker removes them. A miss goes to the embedding service.
 
-**Durability — no-WAL populate, WAL-backed clear.** Populating an entry on a cache miss is no-WAL (`put_no_wal`): the cache is TTL-bounded and fully regenerable, so a dropped populate just produces a future cache miss that re-fetches from the embedding service, and staying off the WAL removes a per-populate fsync from the query hot path (the latency motivation for caching in the first place). Clearing the cache (`DELETE /admin/indices/vector/query-cache`) uses WAL-backed deletes, like the vector-index cleanup deletes (see §7, *Durability guarantees*): the periodic no-WAL flush tick has usually already persisted the cached entries, so a clear tombstone lost to a crash before the next tick would resurrect entries the operator explicitly cleared.
+**Filling the cache skips the WAL; clearing it does not.** An entry is written with `put_no_wal`. The cache only holds what the embedding service can recompute, so an entry lost to a crash is just a later miss, and skipping the WAL keeps an fsync off the query path, which is what the cache is for.
+
+Clearing the cache (`DELETE /admin/indices/vector/query-cache`) deletes **with** the WAL. The no-WAL entries are written to disk with their namespace's memtable, usually well before the clear, so a clear that skipped the WAL and was lost to a crash would bring back entries the operator had cleared.
 
 ---
 
 ## 7. Async Write Path & Durability
 
-Vector indexing is **asynchronous and decoupled from document writes**. A document write never contacts the embedding service inline; it durably enqueues work that a background worker drains later. This keeps writes fast and the system resilient to an embedding service that is slow, restarting, or entirely down.
+Vector indexing is **asynchronous and decoupled from document writes**. A document write never calls the embedding service. It durably queues the work, and a background worker does it later. This keeps writes fast, and keeps the store working when the embedding service is slow, restarting or down.
+
+This section follows the path in order: the write (*Write path*), why its two writes are ordered the way they are (*Crash recovery*), the worker that does the embedding (*Background worker*), what happens when the service is unavailable or an entry keeps failing, and how the vector writes are made durable.
 
 ### Write path
 
-1. `put` / `kv_put` extracts the embedding field, enqueues a `(namespace, doc_id, text)` entry in the durable `system_pending_vec_index` KV namespace, and then writes the document. The two writes are not atomic, so their order matters: the queue entry always comes first (see [Crash recovery: the queue comes first](#crash-recovery-the-queue-comes-first)). The write returns without contacting the embedding service.
-2. `VecIndexWorker` (`minnal_db/src/semantic_search/workers/vec_index.rs`) consumes the queue in the background — see [Background worker](#background-worker).
+1. `put` / `kv_put` takes the document's embedding text and queues a `(namespace, doc_id, text)` entry in the `system_pending_vec_index` namespace (durable, WAL-backed), then writes the document. It returns without calling the embedding service.
+2. The background worker, `VecIndexWorker`, drains the queue (*Background worker*, below).
 
-### Embedding service availability
+The two writes are separate, not one transaction, so their order matters. The next subsection explains why the queue entry always comes first.
 
-The embedding service being unreachable is **never fatal**:
+### Crash recovery: the queue comes first
 
-- **At startup**, the server probes `GET {base_url}/healthcheck` (the configured model must be listed and ready), then embeds a probe text through both of the model's endpoints and checks the vectors have `embedding_dim` dimensions. On failure it logs an error and **starts anyway**; the failure surfaces later at call time. The background worker starts regardless of the probe result.
-- **At query time**, a search that cannot reach the service returns an error to the caller (`EmbeddingFailed`) — no crash, no partial index corruption.
-- **At index time**, the worker simply fails the affected queue entries and retries them on later passes (see [Retry & exhaustion](#retry--exhaustion)). Because the queue is durable, no indexing work is lost while the service is down — it drains once the service returns.
+A crash can fall between the queue entry and the document. Every write therefore queues **first** and writes the document second, and marks the document as being written from before the first write until the second returns (`InFlightWrites`, below):
+
+| Operation | First write | Second write |
+|---|---|---|
+| `put` / `kv_put` with embedding text | `Embed` entry with the new text | the document |
+| `put` / `kv_put` with empty embedding text, `delete` / `kv_delete` | `Clear` tombstone (then the vectors are deleted) | the document |
+
+A crash between the two writes leaves a queue entry that does **not** describe the document: an embed of text the store never received, or a `Clear` for a document that is still there. It never leaves a changed document with nothing queued. So the queue alone lists every document whose vectors may be out of date, and recovery is simply the worker draining it, as it does after every start. Nothing scans the documents, so restart cost does not grow with the store.
+
+Before acting on an entry, the worker checks whether a write to its document is in progress. If one is, it skips the entry: that write's own queue entry describes where the document is going, and the write wakes the worker when it ends. Otherwise it reads the document's current embedding text and compares (`vector_kv::check_entry_against_document`):
+
+- An `Embed` entry describes the document if its text is the document's text. A `Clear` entry describes it if the document is absent or has no embedding text.
+- If the entry does not describe the document, it is rewritten to describe it (an `Embed` of the document's text, or a `Clear`) with a fresh retry count, and carried out on the next pass. The rewrite applies only if the entry is unchanged, so it never replaces a newer write's entry.
+
+Skipping documents with a write in progress is what makes a mismatch mean "a write was cut short". Without it, the worker could read the document between a live writer's two writes and rewrite the writer's new entry back to the old text. Or it could embed a re-index's older copy of the text after completing the writer's entry, but before the writer's document write landed. Either way the new document would be left with the wrong vectors. The same check also corrects entries that a bulk re-index (`reindex-all`) queued from an older copy of a document.
+
+**`InFlightWrites` is not a lock.** Nothing waits on it. A write adds its document (a 64-bit hash of store and key, with a count for concurrent writes) and removes it when the write returns, fails or is cancelled; the worker only looks. Reads never touch it, and stores without semantic search never use it. It holds about 16 bytes per write in progress, and nothing once writes finish.
+
+The crash tests in `vector_kv::tests::crash_audit` check all of this. They crash before every write of an upsert, a delete, a re-embed racing a delete, and a stale re-index entry, under five patterns of which namespaces had been flushed to disk, then restart with the worker alone and check that the vectors match the store. With the check disabled, every scenario fails.
 
 ### Background worker
 
-`VecIndexWorker` runs as a single background tokio task. On startup it first **drains any surviving queue entries** (crash recovery), then loops, woken by a write `notify` signal or a 30 s fallback poll.
+`VecIndexWorker` (`workers/vec_index/`) is a single tokio task. When the database opens it first drains whatever is still queued, which is how work cut short by a crash is redone. After that it is woken by every write, or every 30 seconds if nothing wakes it.
 
-The worker never reads the queue whole: its values are the documents' texts, and after a bulk load it can hold every document. It works in *rounds*. A round walks each namespace that has queued entries from its first entry to its last, with a cursor per namespace, and each *pass* of the round reads the next page (up to 1,024 entries) of every namespace. Another round follows while the last one carried out, failed or rewrote anything, so entries that arrived behind a cursor are picked up too. Each pass:
+**How it reads the queue.** The worker never reads the queue whole: its values are the documents' texts, and after a bulk load it can hold every document. It works in *rounds*. A round walks each namespace that has queued entries from its first entry to its last, with a cursor per namespace. Each *pass* of a round reads the next page (up to 1,024 entries) of every namespace, and visits the namespaces in turn (round-robin), so no store can starve the others. Another round follows as long as the last one embedded, failed or rewrote anything, so entries that arrived behind a cursor are picked up too.
 
-- **Skips exhausted entries** (`retry_count ≥ max_retries`). They stay in the queue; the cursor moves past them, so they never hold up the entries behind them.
-- Groups the rest by namespace and visits them in **round-robin** order so no single namespace can starve others.
-- Calls `embed_document_floats` (one embedding call per document — whole text + chunks in a single ordered batch) for up to `concurrency` entries at once.
-- **On success:** writes the `VectorIndex` entries across all three companion namespaces. Written entries collect in a batch of up to 256; the batch is made durable with one fsync of the vector index WAL, and only then is each entry **completed** (removed from the queue). These are independent writes (not atomic), so a crash between them just re-processes the entry idempotently on the next pass.
-- **Completion is conditional.** A pass works from the page it read, so an upsert or delete of a document can land between that read and the entry's completion. Completion and failure bookkeeping are each an atomic read-modify-write of the queue key (a `merge`) that only acts if the stored entry is still the one the worker took (same kind and text). Failure bookkeeping is WAL-backed; completion uses `merge_no_wal`, the same operation without a WAL entry (see *Queue durability* below):
-  - a newer upsert's entry is left for the next pass, so its text still gets embedded (otherwise the entry would be deleted and the stale vectors kept);
+**What it does with each entry.**
+
+- **Exhausted entries are skipped** (`retry_count ≥ max_retries`). They stay in the queue, and the cursor moves past them, so they never hold up the entries behind them.
+- **The rest are embedded**, up to `concurrency` at once, each with one embedding request (whole text plus chunks, `embed_document_floats`).
+- **On success**, the worker writes the document's codes to its companion namespaces. Written entries collect in batches of up to 256. Each batch is made durable with one fsync of the vector index WAL, and only then is each of its entries **completed**, that is, removed from the queue. A crash between these steps only means the entry is processed again, with the same result.
+- **Completion is conditional.** A pass works from the page it read, so a new upsert or delete of the document can land between that read and the completion. Completion, like the failure bookkeeping, is a single-key read-modify-write (a `merge`) that only acts if the stored entry is still the one the worker took, with the same kind and text:
+  - a newer upsert's entry is left for the next pass, so its text still gets embedded (otherwise the entry would be deleted and the old vectors kept);
   - a failure never overwrites a newer entry with the older text;
-  - if the entry has become a `Clear` tombstone, the document was deleted mid-embed, so the worker deletes the vectors it just wrote and retires the tombstone.
-- **Clear tombstones.** Deletes, and upserts whose embedding text is now empty, write a `Clear` entry *before* deleting the vectors synchronously. The worker retires it by deleting the vectors again (idempotent) and removing it, unless a re-upsert has replaced it meanwhile. An empty-text upsert of a document that never had vectors or a pending entry writes nothing.
-- **On failure:** increments the entry's `retry_count`, persists it, and logs a `WARN` with namespace, doc-id, attempt number, and whether the budget is now exhausted.
+  - if the entry has become a `Clear` tombstone, the document was deleted while it was being embedded, so the worker deletes the vectors it just wrote and retires the tombstone.
+- **`Clear` tombstones.** A delete, or an upsert whose embedding text is now empty, writes a `Clear` entry and then deletes the vectors itself. The worker retires the tombstone by deleting the vectors again (which changes nothing if they are gone) and removing it, unless a new upsert has replaced it meanwhile. An empty-text upsert of a document that never had vectors or a queued entry writes nothing.
+- **On failure**, the worker increments the entry's `retry_count`, saves it, and logs a `WARN` with the namespace, document id, attempt number, and whether the entry is now exhausted.
 
-The worker's behaviour is tuned by the `[vector_index]` TOML section: `concurrency` (default `6`), `max_retries` (default `5`), and `retry_wait_secs` (default `2`, slept after any pass containing a failure).
+The worker's settings are in the `[vector_index]` table of the config file: `concurrency` (default 6), `max_retries` (default 5) and `retry_wait_secs` (default 2: how long the worker waits after a round with a failure).
+
+### Embedding service availability
+
+An unreachable embedding service is **never fatal**:
+
+- **At startup**, the server calls `GET {base_url}/healthcheck` (each model in use must be listed and ready), then embeds a probe text through both of the model's endpoints and checks the vectors have `embedding_dim` dimensions. If that fails it logs an error and **starts anyway**; the problem shows up later, when the service is called. The background worker starts either way.
+- **At query time**, a search that cannot reach the service returns an error to the caller (`EmbeddingFailed`). Nothing crashes, and the index is not touched.
+- **At index time**, the worker fails the affected queue entries and retries them on later passes (*Retry & exhaustion*, below). The queue is durable, so no indexing work is lost while the service is down; it drains once the service is back.
 
 ### Retry & exhaustion
 
-A failed entry is retried up to `max_retries` times (incrementing `retry_count` each failure, with a `retry_wait_secs` back-off after a round with a failure). Once `retry_count` reaches `max_retries` the entry is **exhausted**:
+A failed entry is retried up to `max_retries` times. Each failure increments its `retry_count`, and the worker waits `retry_wait_secs` after a round with a failure. Once `retry_count` reaches `max_retries`, the entry is **exhausted**:
 
-- It is **skipped on every subsequent pass** and **left in the queue** (never auto-deleted) for inspection.
-- Each pass logs a `WARN` that *N* entries have reached `max_retries` and await action.
-- **The document itself is untouched** — it remains stored and fully readable via normal reads/scans. Only its vector index is missing, so it simply won't appear in semantic-search results until re-indexed.
+- It is **skipped on every later pass** and **left in the queue** for inspection; it is never deleted automatically.
+- Each round logs a `WARN` that *N* entries have reached `max_retries` and are waiting to be dealt with.
+- **The document itself is untouched.** It stays stored and readable through normal reads and scans. Only its vectors are missing, so it does not appear in semantic-search results until it is indexed again.
 
-Exhausted entries can be inspected or removed individually:
+Exhausted entries can be inspected or removed one at a time:
 
 ```
 GET    /admin/indices/{ns}/vector/queue            → list queued entries (incl. retry_count, last_error)
@@ -472,7 +649,7 @@ DELETE /admin/indices/{ns}/vector/queue/{doc_id}   → drop one entry
 
 ### Recovering exhausted entries (re-indexing)
 
-The queue is keyed by `(namespace, doc_id)`, so an entry is a **single row that is overwritten**, never duplicated — you can never have two competing rows for the same document. Re-enqueueing therefore **resets** the existing entry rather than appending a second one. Every re-enqueue path writes `retry_count = 0`, so an exhausted (`retry_count = 5`) entry becomes actionable again and the worker retries it on its next pass:
+The queue is keyed by `(namespace, doc_id)`, so each document has at most one entry, which later writes overwrite. Queuing a document again therefore **resets** its entry rather than adding a second one. Every way of queuing it again writes `retry_count = 0`, so an exhausted entry becomes active again and the worker retries it on its next pass:
 
 | Trigger | Endpoint / call | Effect on an exhausted entry |
 |---|---|---|
@@ -481,63 +658,47 @@ The queue is keyed by `(namespace, doc_id)`, so an entry is a **single row that 
 | Re-index all failed | `POST /admin/indices/{ns}/vector/reindex-failed` | Resets every exhausted entry in `{ns}` → `retry_count = 0`, the same way |
 | Full re-index | `POST /admin/indices/{ns}/vector/reindex-all` | **Deletes** existing exhausted entries, then re-enqueues every document at `retry_count = 0` |
 
+### How the vector writes are made durable
+
+Each write the indexing path makes is as durable as it needs to be, and no more, because every main-WAL write costs an fsync.
+
+**The queue.** Every new entry, retry count and `Clear` tombstone is WAL-backed and survives a crash. Completing an entry is not: it uses `merge_no_wal`, the same conditional removal without a WAL record, so it reaches disk when the queue's memtable is next flushed (within one LSM worker tick, 60 s by default). A completion lost to a crash only brings the entry back, and the document is embedded again with the same text, which is harmless. As a WAL-backed write it would cost one main-WAL fsync per document.
+
+**The codes.** The chunk codes (`{ns}_sparse_vector`) and whole-document codes (`{ns}_dense_vector`) skip the main WAL. They are bulky and can always be recomputed by embedding the document again, so an fsync per chunk, and a second copy of each code in the main WAL, would be pure overhead. They go to a separate log instead, the **vector index WAL** (one per database), with no fsync per write. The worker makes a whole batch durable with one fsync of that log before it completes the batch's queue entries, and after a crash the log's unretired records are replayed. A crash before that fsync can still lose a batch's codes, but its entries were not completed, so the worker embeds them again. The design is in `Vector-Index-WAL-Design.md`.
+
+**The meta.** The worker's write of a document's `{ns}_sparse_vector_meta` entry, which lists every posting holding the document's chunks, is WAL-backed and written before the chunks, so the meta always lists every chunk key that can be on disk. (Partition maintenance writes metas, chunks and deletes to the vector index WAL instead, with one fsync per batch; its journal redoes any step a crash interrupts, §3.5.)
+
+**Deletes.** The deletes that clean up a document's old codes stay **WAL-backed**: the deletes of keys in postings that an updated document no longer uses, and the full cleanup when a document is deleted (`delete_vector` reads the meta to find and delete every chunk key, then deletes the whole-document code). They are tiny, so skipping the WAL would save little. And unlike a lost code, a lost delete would not heal itself: embedding again rewrites the keys the meta lists, but a lost delete leaves an *orphan* key that no meta lists and nothing revisits.
+
+Every one of these writes is safe to repeat, so if a write that spans several namespaces fails partway, a retry always reaches the correct final state.
+
+### Orphaned index entries are filtered at read time
+
+A document and its vectors are separate writes, so they can briefly disagree: during a crash window, or when a delete races the indexer. A search can therefore find a document id that no longer resolves to a document.
+
+The REST API guards against this: it fetches each result's document and drops any that no longer exist (`decode_results` / `hydrate_kv_results`), so an orphaned index entry never shows up as a result. This only filters at read time; it does not delete the orphan. Nothing sweeps for orphans of documents deleted outside these write paths either: a sweep would be destructive and would race the indexer, so the read-time filter handles what a user would see.
+
+### Corrupt vectors
+
+A vector entry whose stored bytes no longer decode is skipped by search and counted (`GET /admin/indices/vector/corruption-metrics`). To repair it, re-index the store (`POST /admin/indices/{ns}/vector/reindex-all`), which embeds every document again.
+
 ### Queue entry format
 
-Queue keys encode `(namespace, doc_id)` (length-prefixed namespace ‖ doc-id bytes) so rapid successive writes to the same document overwrite the entry — the worker makes exactly one dual-embedding call for the most-recent text. A queue value is:
+A queue key is the namespace's length (2 bytes, big-endian), the namespace, then the document id's bytes. Rapid writes to one document therefore overwrite one entry, and the worker makes one embedding request for the latest text. A queue value is:
 
 ```
 0x03 ‖ kind (1 B: 0 = embed, 1 = clear) ‖ retry_count (4 B BE) ‖ error_len (4 B BE) ‖ error_bytes ‖ text_bytes
 ```
 
-The leading byte is a format version. The decoder also reads versions 1 and 2, which lack the kind (and, in version 1, the error) and are treated as embed entries. The admin queue listing shows each entry's `kind`.
-
-### Durability guarantees
-
-#### Queue durability & crash recovery
-
-The pending-embed queue lives in a standard minnal_db namespace. Every enqueue, retry count and `Clear` tombstone is WAL-backed and survives a crash. Completing an entry is not: it uses `merge_no_wal`, which applies the same conditional removal under the key's lock but writes no WAL entry, so it becomes durable when the queue's memtable is next flushed (at most one LSM worker tick, 60 s by default). A completion lost to a crash only brings the entry back, and the document is embedded again with the same text, which is harmless; as a WAL-backed write it would add one main-WAL write per document. On startup the worker drains any entries that were still queued before entering its normal notify-driven loop, so work that was in flight at the moment of a crash is simply re-attempted.
-
-The two companion-namespace vector **payloads** — sparse chunks (`{ns}_sparse_vector`) and dense (`{ns}_dense_vector`) — skip the main WAL: the quantised payloads are bulky and fully reconstructable by re-embedding, so a per-chunk WAL fsync plus a second copy in the WAL would be pure overhead. They go to a separate log, the **vector index WAL** (one per database), with no fsync per write; the worker makes a whole batch durable with one fsync of it before completing the batch's queue entries, and after a crash the log's unretired records are replayed. The worker's write of the sparse-meta (`{ns}_sparse_vector_meta`), which lists every posting holding the document's chunks, is WAL-backed and written before the chunks. (Partition maintenance writes metas, chunks and deletes all to the vector index WAL instead, one fsync per batch; its journal redoes any step a crash interrupts.) A crash before the batch's fsync can still lose its vectors; those entries were not completed, so the worker redoes them. The design is in `Vector-Index-WAL-Design.md`.
-
-The worker's and document deletes' cleanup **deletes** are the exception — they stay **WAL-backed**. These are the stale-cluster deletes during an upsert (composite keys for clusters the re-embedded document no longer belongs to) and the full reverse-lookup cleanup on document deletion (`delete_vector` reads `{ns}_sparse_vector_meta` to find and delete every composite key, then the dense entry). They are tiny key-only tombstones, so the no-WAL throughput argument does not apply, and — unlike a lost payload write — a lost delete is **not** self-healing: a re-embed rewrites the keys the document's meta lists, whereas a lost delete leaves an *extra* orphan composite key that nothing lists and nothing revisits. Keeping the deletes durable prevents that phantom entirely. Every operation is idempotent: if a multi-namespace write fails partway, a retry always converges to the correct final state.
-
-#### Orphaned index entries are filtered at read time
-
-A document and its vector index are separate writes that can drift apart — for example during a write crash window, or when a delete races the async indexer. As a result, a search candidate's `doc_id` may not resolve to a live document.
-
-The search path guards against this by fetching each hit's document and dropping any that no longer exist (`decode_results` / `hydrate_kv_results` in the API layer), so an orphaned vector-index entry never surfaces as a dangling search result. This is a cheap read-time filter only — it does not delete the orphan.
-
-#### Crash recovery: the queue comes first
-
-Writing a document and queuing its embed job are two separate writes, so a crash can fall between them. Every write therefore queues **first** and writes the document second, and marks the document as being written from before the first write until the second returns (`InFlightWrites`, below):
-
-| Operation | First write | Second write |
-|---|---|---|
-| `put` / `kv_put` with embedding text | `Embed` entry with the new text | the document |
-| `put` / `kv_put` with empty embedding text, `delete` / `kv_delete` | `Clear` tombstone (then the vectors are deleted) | the document |
-
-A crash between the two writes leaves a queue entry that does **not** describe the document: an embed of text the store never received, or a `Clear` for a document that is still there. It never leaves a changed document with nothing queued. So the queue alone lists every document whose vectors may be out of date, and recovery is the worker draining it, as it does after every start. Nothing scans the documents, so restart cost does not grow with the corpus.
-
-Before acting on an entry, the worker checks whether a write to its document is in progress. If one is, it skips the entry: that write's own queue entry describes where the document is going, and the write wakes the worker when it ends. Otherwise it reads the document's current embedding text and compares (`vector_kv::check_entry_against_document`):
-
-- An `Embed` entry describes the document if its text is the document's text. A `Clear` entry describes it if the document is absent or has no embedding text.
-- If the entry does not describe the document, it is rewritten to describe it (an `Embed` of the document's text, or a `Clear`) with a fresh retry count, and carried out on the next pass. The rewrite is conditional on the entry being unchanged, so it never replaces a newer write's entry.
-
-Skipping documents with a write in progress is what makes a mismatch mean "a write was cut short". Without it, the worker could read the document between a live writer's two writes and rewrite the writer's new entry back to the old text. Or it could embed a re-index's older snapshot after completing the writer's entry but before the writer's document write landed. Either way the new document would be left with the wrong vectors. With it, the check also corrects entries that a bulk re-index (`reindex-all`) enqueued from an older snapshot of a document.
-
-**`InFlightWrites` is not a lock.** Nothing waits on it: a write adds its document (a 64-bit hash of store and key, with a count for concurrent writes) and removes it when the write returns, errors or is cancelled. The worker only looks. Reads never touch it, and stores without semantic search never use it. It holds about 16 bytes per write in progress, and nothing once writes finish.
-
-Crash tests: `vector_kv::tests::crash_audit` crashes before every write of an upsert, a delete, a re-embed racing a delete, and a stale re-index entry, under five flush patterns, then restarts with the worker alone and checks the vectors match the store. With the check disabled, every scenario fails.
-
-**Corrupt vectors.** A vector entry whose stored bytes no longer decode is skipped by search and counted (`GET /admin/indices/vector/corruption-metrics`). To repair it, re-index the store (`POST /admin/indices/{ns}/vector/reindex-all`), which re-embeds every document.
-
-Nothing deletes orphan index entries for documents that were deleted outside these write paths: a sweep would be destructive and race the async indexer, so the read-time filter above handles the user-visible symptom instead.
+The leading byte is the format version; a value with any other version does not decode. The admin queue listing shows each entry's `kind`.
 
 ---
 
 ## 8. Configuration
 
-The server's `[semantic_search]` table holds only what concerns the embedding service:
+Settings live in two places. The server's config file holds what concerns the embedding service and the server as a whole. Each store's schema holds everything that shapes that store's index, filled from the server's defaults when the store first enables semantic search.
+
+The server's `[semantic_search]` table:
 
 | Parameter | Default | Description |
 |---|---|---|
@@ -548,42 +709,34 @@ The server's `[semantic_search]` table holds only what concerns the embedding se
 | `[maintenance]` `threads` / `rebuild_threads` | `2` / `2` | Stores maintained at once; k-means threads of a rebuild (1 or 2), on a pool of its own. |
 | `partition_history_ttl_secs` | `2592000` | How long recall checks, code reads and rebuilds stay in the partition history (30 days). |
 
-Everything that shapes one store's index lives in its schema's `vector_index`. `[semantic_search.maintenance]` and `[semantic_search.search_defaults]` only give the values a schema is filled with when the store first enables semantic search:
+The background worker's settings are in `[vector_index]` (§7, *Background worker*).
+
+A store's schema holds its `vector_index` settings. `[semantic_search.maintenance]` and `[semantic_search.search_defaults]` only give the values a schema is filled with when the store first enables semantic search:
 
 | Setting | Default | Description |
 |---|---|---|
 | `embedding_model` | `gemma` | Model requested from the service on every request (`/embedding/{model}/…`). Fixed once set. |
 | `embedding_dim` | `768` | Dimension of the vectors the service returns. Fixed once set. |
 | `chunking.window_size` / `sliding_size` | `4` / `2` | Sentences per document chunk, and the step between chunks (queries are not chunked). Fixed once set. |
-| `quantisation.pass1_bits` | `1` | Bits per dimension of chunk (Pass-1) codes: 1, 2 or 4. Chosen when semantic search is enabled; fixed once set (see *Choosing a Pass-1 width*, §3.4). |
+| `quantisation.pass1_bits` | `1` | Bits per dimension of chunk (Pass-1) codes: 1, 2 or 4. Chosen when semantic search is enabled; fixed once set (see *Choosing a Pass-1 width*, §3.6). |
 | `quantisation` (other fields) | 8 bits, zero Pass-2 centre | Pass-2 width and centre, read-only; the rotation seed, fixed once set. |
 | `search.max_probes` | `256` | Pass 1 reads the nearest this many postings (every posting of a store with fewer). |
 | `search.min_probes` | `1` | Floor on postings read, for requests that lower `max_probes`. |
 | `search.first_pass_top_k` | `1000` | Candidates kept after Pass 1 for dense re-ranking. |
 | `search.top_k` | `100` | Results returned. |
-| `maintenance.*` | see §3.4 | How the store's partition splits, reassigns and merges. |
+| `maintenance.*` | see §3.6 | How the store's partition splits, reassigns and merges. |
 
-Search settings can be changed later (`update_vector_search` amendment) and overridden per request.
+A store's search settings can be changed later (the `UpdateVectorSearch` schema amendment) and overridden per request.
 
 ### Profiling search latency
 
-`real_kv_search_profile` in `minnal_db/src/semantic_search/vector_kv/tests/real_kv_profile.rs` (an `#[ignore]`d test)
-runs the real two-pass `search()` over a real `minnal_db`-backed store (synthetic
-vectors and centres, but real LSM + value-log `pread` I/O) and phase-times
-posting choice, Pass-1 sparse-scan I/O, Pass-2 dense-fetch I/O, the scoring
-remainder, and the whole query, at several fixed probe counts and chunks per
-document. It needs no embedding service.
+To see where a search's time goes without an embedding service, run `real_kv_search_profile` (`minnal_db/src/semantic_search/vector_kv/tests/real_kv_profile.rs`, an `#[ignore]`d test). It runs the real two-pass `search()` over a real store, with synthetic vectors and centres but real storage-engine and value-log reads, at several probe counts and chunks per document. It times each phase: choosing postings, Pass 1's scan, Pass 2's fetch, the scoring, and the whole query.
 
 ```sh
 cargo test -p minnal_db --no-default-features --features doc-store,semantic-search --lib real_kv_search_profile --release -- --ignored --nocapture
 ```
 
-Pass-1 sparse-scan I/O is 49–76% of `search()` at 8 chunks per document and
-grows roughly linearly with the entries scanned. The SIMD dot products are a
-minority of the cost. Pass 2 re-scores a fixed `first_pass_top_k` candidates, so
-its share shrinks as more is read. Recall and nDCG against entries read are
-measured on frozen BEIR embeddings by the frozen eval
-(`semantic_search/eval`, design doc M0).
+At 8 chunks per document, Pass 1's scan is 49–76% of `search()`, and grows roughly linearly with the entries scanned. The SIMD dot products are a minority of the cost. Pass 2 rescores a fixed `first_pass_top_k` candidates, so its share shrinks as more is read. Recall and nDCG against entries read are measured separately, on frozen BEIR embeddings, by the evaluations in `semantic_search/eval`.
 
 ---
 
@@ -592,7 +745,9 @@ measured on frozen BEIR embeddings by the frozen eval
 | Component | File |
 |---|---|
 | Embedding service client + two-pass search | `minnal_db/src/semantic_search/service/mod.rs` |
+| Document chunking (sentences into sliding windows) | `minnal_db/src/semantic_search/chunking/mod.rs` |
 | RaBitQ quantisation (encode + decode) | `minnal_db/src/semantic_search/quantisation/rabitq/mod.rs` |
+| Random rotation | `minnal_db/src/semantic_search/quantisation/rotation.rs` |
 | `VectorIndex` struct + `VectorKvStore` trait | `minnal_db/src/semantic_search/index/vector_index.rs` |
 | Distance estimators (Pass 1 at any width, Pass 2 multi-bit) | `minnal_db/src/semantic_search/index/distance_estimator.rs` |
 | A store's partition (postings, centres, routing epoch) + choosing the postings a search reads | `minnal_db/src/semantic_search/cluster/layout.rs` |
@@ -603,9 +758,9 @@ measured on frozen BEIR embeddings by the frozen eval
 | Balanced 2-means and k-means | `minnal_db/src/semantic_search/cluster/split.rs`, `cluster/kmeans.rs` |
 | Composite key encoding (posting ‖ doc_id) | `minnal_db/src/semantic_search/index/composite_key.rs` |
 | Scoring, coarse-assignment and end-to-end benchmarks | `minnal_db/benches/semantic_search/bench_distance_estimation.rs` |
-| Vector KV storage (three namespaces) + query cache | `minnal_db/src/semantic_search/vector_kv/` |
+| Vector KV storage (companion namespaces, embed queue, query cache) | `minnal_db/src/semantic_search/vector_kv/` |
 | Latency profiling harness (see §8) | `minnal_db/src/semantic_search/vector_kv/tests/real_kv_profile.rs` (ignored test) |
-| Async vector-index background worker | `minnal_db/src/semantic_search/workers/vec_index.rs` |
+| Embedding worker (rounds, passes, completion batches) | `minnal_db/src/semantic_search/workers/vec_index/` |
 | Document store | `minnal_db/src/doc_store/` |
 
 ---
@@ -614,7 +769,7 @@ measured on frozen BEIR embeddings by the frozen eval
 
 ### SPFresh
 
-The way each store grows and maintains its partition (§3) follows SPFresh's LIRE protocol: split a posting that grows too large, reassign the nearby vectors the split leaves misplaced, and merge postings that shrink too small, all in place and while the index keeps serving reads and writes. minnal takes LIRE's split, reassignment and merge rules, its reassignment range and merge ratio, and the balanced 2-means parameters of its reference implementation, SPTAG. Where minnal departs from them, and why, is listed in §3.6.
+The way each store grows and maintains its partition (§3) follows SPFresh's LIRE protocol: split a posting that grows too large, reassign the nearby vectors the split leaves misplaced, and merge postings that shrink too small, all in place and while the index keeps serving reads and writes. minnal takes LIRE's split, reassignment and merge rules, its reassignment range and merge ratio, and the balanced 2-means parameters of its reference implementation, SPTAG. Where minnal departs from them, and why, is listed in §3.8.
 
 > **SPFresh: Incremental In-Place Update for Billion-Scale Vector Search**
 > Yuming Xu, Hengyu Liang, Jin Li, Shuotao Xu, Qi Chen, Qianxi Zhang, Cheng Li, Ziyue Yang, Fan Yang, Yuqing Yang, Peng Cheng, Mao Yang

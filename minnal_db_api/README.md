@@ -701,7 +701,7 @@ this many), `min_probes` (a floor for requests that lower `max_probes`),
 `maintenance` accepts `target_posting_size`, `reassign_range`, `merge_ratio`,
 `skip_uncertain_moves`, `split_samples`, `split_init_trials`, `split_max_iters`
 and `split_lambda_factor`. What each one does, its default and its allowed range
-are in [Semantic-Search-Architecture.md §3.4](../minnal_db/src/semantic_search/docs/Semantic-Search-Architecture.md#34-parameters).
+are in [Semantic-Search-Architecture.md §3.6](../minnal_db/src/semantic_search/docs/Semantic-Search-Architecture.md#36-parameters).
 The embedding model, dimension, chunking and Pass-1 code width
 (`quantisation.pass1_bits`) are fixed once semantic search is enabled and cannot
 be changed here. A value out of range returns `400`; a store

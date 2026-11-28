@@ -129,6 +129,20 @@ may keep the "why it changed" history that stops a regression.)
 - **Write for someone new to the project, or the author after a month away.**
   Lead with what the reader needs; define a term before using it (`benchmark.md`
   has a *Terms used here* list); prefer plain words to internal identifiers.
+- **Start from the context and build up; write prose, not notes** (user rule,
+  2026-11-29). A section opens with the problem it solves and why it is hard,
+  then introduces ideas in the order they depend on each other: each term
+  defined where it is first needed, the ordinary case before the exceptions,
+  the mechanism before the measurements, trade-off tables and edge cases. Write
+  full sentences in short paragraphs, one idea each. A paragraph that strings
+  several mechanisms together (`a; b; c, so d`) is notes: split it, or make it a
+  list or numbered steps. The test: a newcomer reading top to bottom, once, can
+  explain how it works before reaching the numbers.
+- **Every diagram gets a guide beside it** (user rule, 2026-11-29): what it
+  models and how the model differs from the real thing (dimensions, limits,
+  scale), how to read each panel, mark and counter, and, for an animation, what
+  happens at each step and why, in the order it plays and numbered as it plays.
+  Update the guide whenever the diagram's script changes.
 - **No history.** No "used to", "previously", "the previous run", "since commit
   X", dated fix notes, or old-versus-new numbers. State how it works now and why.
   A commit hash or date is fine only as provenance for a measurement.
