@@ -30,7 +30,7 @@ The interface is organised into four tabs, each mapping onto a part of the minna
 | **Schema** | Create, view, amend, and delete document stores and KV stores; manage field indices and embedding fields; view a semantic-search store's vector-index settings and change its search and maintenance settings (see [Vector-index settings](#vector-index-settings)). |
 | **Documents** | Browse, get, put, and delete documents; range scans and prefix scans with pagination. |
 | **Query** | Run predicate queries against field indices, plus semantic search and filtered semantic search. |
-| **Admin** | Six sub-tabs. **Storage**: server health, storage stats, WAL/LSM/value-log inspection, schema import. **Ops Metrics**: engine-wide and per-store counters, including the field-index write buffer. **Field Indexes**: builds, health and repair, waste, blob and row-map stats, reindex and drop. **Vector Indexes**: every vector store, and one store in detail, including whether a partition rebuild would help (see [Vector Indexes](#vector-indexes)). **Lifecycle**: the index jobs of the selected store (running and ended, with their progress and a Cancel button) or every store's running jobs, and the lifecycle audit log (see [Store lifecycle](#store-lifecycle)). **System Maintenance**: the server-wide actions — value-log GC, WAL GC, LSM compaction, field index checkpoint and clearing the query-embedding cache — each with what it does; they cover every namespace, whatever the sidebar selects. |
+| **Admin** | Six sub-tabs. **Storage**: server health, storage stats, WAL/LSM/value-log inspection, schema import. **Ops Metrics**: rates and latency over a chosen window (operations per second with p50/p95/p99, the embed queue, field-index changes, WAL fsyncs, bytes written, GC), uptime and restarts, for the engine or the selected store, refreshed every 10 s; then the engine-wide and per-store counters since startup, including the field-index write buffer. **Field Indexes**: builds, health and repair, waste, blob and row-map stats, reindex and drop. **Vector Indexes**: every vector store, and one store in detail, including whether a partition rebuild would help (see [Vector Indexes](#vector-indexes)). **Lifecycle**: the index jobs of the selected store (running and ended, with their progress and a Cancel button) or every store's running jobs, and the lifecycle audit log (see [Store lifecycle](#store-lifecycle)). **System Maintenance**: the server-wide actions — value-log GC, WAL GC, LSM compaction, field index checkpoint and clearing the query-embedding cache — each with what it does; they cover every namespace, whatever the sidebar selects. |
 
 ### Store lifecycle
 
@@ -267,6 +267,7 @@ minnal_ui/
 │   ├── api.js      # Thin async wrapper over the minnal REST API
 │   ├── app.js      # UI logic, rendering, event handling
 │   ├── lifecycle.js # store states, Admin → Lifecycle (jobs, audit log)
+│   ├── ops_history.js # Admin → Ops Metrics: the rates and latency charts
 │   ├── vector_ops.js # Admin → Vector Indexes
 │   ├── probe_trace.js # Admin → Vector Indexes → Probe trace (d3)
 │   ├── vendor/d3.min.js # d3 v7.9.0, vendored so the UI works offline

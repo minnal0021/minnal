@@ -2440,15 +2440,17 @@ async function loadAdminOpsPanel() {
   if (!panel) return;
   panel.innerHTML = `
     ${guideOps()}
+    <div id="ophist-section">${renderOpsHistorySection()}</div>
+
     <div class="section">
-      <div class="section-header"><span class="section-title">ACTIONS</span></div>
+      <div class="section-header"><span class="section-title">COUNTERS SINCE STARTUP</span></div>
       <div class="admin-actions">
-        <button class="btn btn-secondary" onclick="loadOpsMetrics()">↻ Refresh Metrics</button>
+        <button class="btn btn-secondary" onclick="loadOpsMetrics()">↻ Refresh Counters</button>
       </div>
       <div class="text-muted" style="font-size:12px;margin-top:6px">
-        Counters are cumulative since startup, in-memory only — reset to zero on restart
-        (some are repopulated by recovery work on the way up). Sample twice to compute
-        rates. Hover any label for what it measures.
+        Running totals since the server started, kept in memory and reset to zero on restart
+        (some are raised by recovery work on the way up). Their rates are charted above.
+        Hover any label for what it measures.
       </div>
     </div>
 
@@ -2475,7 +2477,7 @@ async function loadAdminOpsPanel() {
       </div>
     </div>
   `;
-  await loadOpsMetrics();
+  await Promise.all([startOpsHistory(), loadOpsMetrics()]);
 }
 
 async function loadOpsMetrics() {
