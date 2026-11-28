@@ -53,16 +53,25 @@ function guideStorage() {
 
 function guideOps() {
   return tabGuide(`
-    <p><b>What this tab is.</b> Counts of the work the engine has done since the server started: reads, writes, lookups
-      in the LSM tree, compactions and garbage collection. They show how busy the engine is and where its work goes. They
-      are kept in memory, so a restart sets them back to zero.</p>
+    <p><b>What this tab is.</b> How busy the engine is and how fast it answers. The server samples every counter every
+      few seconds and keeps the samples (for a day by default), so it can show rates and latency over time. The top half charts them;
+      the bottom half lists the counters themselves, totals since the server started.</p>
     <ul>
-      <li><b>Engine-wide</b> (left): every store added together, plus the logs that belong to no single store.</li>
-      <li><b>Per namespace</b> (right): only the store selected in the sidebar.</li>
+      <li><b>Rates and latency</b> (top): operations per second and their p50, p95 and p99 latency, the embed queue, and
+        the work behind writes (field-index changes, WAL fsyncs, bytes written, garbage collection). Pick
+        <b>Engine</b> for everything together, or the store selected in the sidebar. The window sets how far back to look;
+        the charts refresh every 10 seconds.</li>
+      <li><b>Counters since startup</b> (bottom): engine-wide on the left, the selected store on the right. They are kept
+        in memory, so a restart sets them back to zero.</li>
     </ul>
     <p><b>Notes: what to watch, and what to do.</b></p>
     <ul>
-      <li>The counters only go up. To see a rate, refresh twice and divide the change by the time in between.</li>
+      <li>Latency is timed inside the database, so it leaves out the network and JSON encoding. Each figure is within
+        about 25% of the true value.</li>
+      <li>A vertical line on a chart is a restart. Rates are not drawn across it, because the counters start again from zero.</li>
+      <li>The embed queue should drain to 0 once writes stop. If it stays up while embeds per second is near 0, check the
+        embedding service, and see the ${adminTabLink('vector', 'Vector Indexes')} tab.</li>
+      <li>Field-index changes applied by writers means the field-index worker fell behind, and writes paid for it.</li>
       <li>Apply failures should be 0. A write is safe on disk once it returns. An apply failure means it did not reach
         memory, so reads do not see it until the server restarts and replays it from the WAL.</li>
       <li>Hover any label to see what it counts. For the space the data takes on disk, see the

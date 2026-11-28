@@ -163,6 +163,11 @@ const Api = (() => {
   const stats        = ()  => req('GET',  '/admin/storage/stats');
   const opsMetrics   = ()  => req('GET',  '/admin/storage/ops-metrics');
   const opsMetricsByNamespace = () => req('GET', '/admin/storage/ops-metrics/by-namespace');
+  // The stored history (rates, latencies, gauges, runs) over the last windowS
+  // seconds: of one store when `ns` is given, of the whole engine otherwise.
+  const metricsHistory = (ns, windowS) => req('GET', ns
+    ? `/admin/metrics/stores/${encodeURIComponent(ns)}/history?window_s=${windowS}`
+    : `/admin/metrics/history?window_s=${windowS}`);
   const indexWaste   = ()  => req('GET',  '/admin/storage/index-waste');
   const wal          = ()  => req('GET',  '/admin/storage/wal');
   const vectorIndexWal = ()  => req('GET',  '/admin/storage/vector-index-wal');
@@ -317,7 +322,7 @@ const Api = (() => {
     // kv semantic
     kvSemanticSearch,
     // admin storage
-    health, stats, opsMetrics, opsMetricsByNamespace, indexWaste, wal, vectorIndexWal, lsm, valueLog, namespaces, physicalNamespaces,
+    health, stats, opsMetrics, opsMetricsByNamespace, metricsHistory, indexWaste, wal, vectorIndexWal, lsm, valueLog, namespaces, physicalNamespaces,
     systemStores, systemStoreMeta, storeKvMeta,
     triggerGc, triggerWalGc, compact, indexCheckpoint,
     // admin indices — cache

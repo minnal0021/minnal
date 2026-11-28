@@ -819,3 +819,33 @@ select { cursor: pointer; }
 .pt-search-edge { stroke: var(--text-3); stroke-dasharray: 1 3; pointer-events: none; }
 .pt-hint { font-size: 12px; }
 .pt-chart-cursor { stroke: var(--text); stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
+
+/* ── Ops metrics history (js/ops_history.js) ─────────────────────────────── */
+.ophist-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; }
+.ophist-group { display: flex; gap: 4px; }
+.ophist-note { font-size: 12px; }
+.ophist-empty { font-size: 13px; margin: 8px 0 16px; }
+.ophist-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.ophist-tile { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; cursor: help; }
+.ophist-tile-label { font-size: 11px; font-weight: 700; letter-spacing: .8px; color: var(--text-2); }
+.ophist-tile-value { font-size: 22px; font-weight: 600; color: var(--text); margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
+.ophist-tile-sub { font-size: 12px; color: var(--text-3); }
+.ophist-table-card { margin-bottom: 16px; }
+.ophist-table td.num, .ophist-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.ophist-table td.bad { color: var(--error); }
+.ophist-table tbody tr { cursor: pointer; }
+.ophist-table tr.ophist-row-on td { background: var(--accent-dim); }
+.ophist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 16px; margin-bottom: 20px; }
+.ophist-chart { min-width: 0; }
+.ophist-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--text-2); margin-bottom: 4px; }
+.ophist-legend i, .ophist-tooltip i { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: middle; margin-right: 6px; }
+.ophist-svg { display: block; overflow: visible; }
+.ophist-grid-line { stroke: var(--border); stroke-width: 1; }
+.ophist-axis { fill: var(--text-3); font-size: 10px; font-variant-numeric: tabular-nums; }
+.ophist-restart { stroke: var(--text-3); stroke-width: 1; }
+.ophist-cross { stroke: var(--text-3); stroke-width: 1; }
+.ophist-tooltip { position: fixed; display: none; z-index: 1000; pointer-events: none; background: var(--bg-3);
+  border: 1px solid var(--border-light); border-radius: var(--radius); padding: 8px 10px; font-size: 12px; color: var(--text);
+  box-shadow: 0 4px 16px rgba(0,0,0,.4); }
+.ophist-tooltip-time { color: var(--text-2); margin-bottom: 4px; }
+.ophist-tooltip b { font-variant-numeric: tabular-nums; margin-left: 6px; }
