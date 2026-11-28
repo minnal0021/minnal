@@ -679,7 +679,17 @@ select { cursor: pointer; }
 .vops-bar-val { font-family: monospace; font-weight: 600; text-align: right; }
 .vops-modal-list { margin-left: 20px; line-height: 1.6; }
 .vops-explain p { line-height: 1.6; margin: 6px 0; }
-.vops-explain ul { margin: 6px 0 10px 20px; line-height: 1.6; }
+.vops-explain ul, .vops-explain ol { margin: 6px 0 10px 20px; line-height: 1.6; }
+.tab-guide { margin-bottom: 20px; }
+.tab-guide p { line-height: 1.6; margin: 6px 0; }
+.tab-guide ul, .tab-guide ol { margin: 6px 0 10px 20px; line-height: 1.6; }
+.tab-link { color: var(--accent); cursor: pointer; }
+.tab-link:hover { text-decoration: underline; }
+/* The UI's own tooltip (tooltips.js), shown for every element with a title. */
+.ui-tip { position: fixed; z-index: 10000; display: none; max-width: 420px; padding: 6px 9px;
+          background: var(--bg-3); border: 1px solid var(--border-light); border-radius: 6px;
+          color: var(--text); font-size: 12px; line-height: 1.5; white-space: pre-line;
+          box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); pointer-events: none; }
 .vops-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
 .vops-chip { background: var(--accent-dim); color: var(--accent); border-radius: 10px; padding: 2px 9px; font-family: monospace; font-size: 12px; }
 .vops-pager { display: flex; align-items: center; gap: 12px; margin-top: 10px; }

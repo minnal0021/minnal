@@ -199,7 +199,7 @@ function renderVectorIndexesTab() {
 
   const tabs = [
     ['overview', 'Overview'],
-    ['decision', 'Rebuild decision'],
+    ['decision', 'Rebuild'],
     ['partition', 'Partition'],
     ['codes', 'Code metrics'],
     ['postings', 'Postings'],
@@ -249,6 +249,7 @@ function resetVopsStore(ns) {
 // ── All vector stores ────────────────────────────────────────────────────────
 function renderVectorLanding(el) {
   el.innerHTML = `
+    ${guideVectorLanding()}
     <div class="admin-actions">
       <button class="btn btn-secondary" onclick="loadVectorLanding()">↻ Refresh</button>
     </div>
@@ -359,7 +360,7 @@ function renderVopsOverview() {
           <div class="vops-decision-title">${esc(d.title)}</div>
           <div class="vops-decision-text">${esc(d.text)}</div>
         </div>
-        <button class="btn btn-secondary btn-sm" onclick="switchVopsTab('decision')">Rebuild decision →</button>
+        <button class="btn btn-secondary btn-sm" onclick="switchVopsTab('decision')">Rebuild →</button>
       </div>` : ''}
     <div class="admin-grid">
       <div class="admin-card">
@@ -455,7 +456,7 @@ function renderVopsBody() {
     trace: renderVopsTrace,
   }[vops.sub];
   if (vops.sub !== 'trace') stopProbeTracePlay();
-  body.innerHTML = r();
+  body.innerHTML = (VOPS_GUIDES[vops.sub]?.() ?? '') + r();
   if (vops.sub === 'trace') drawProbeTrace();
 }
 
@@ -547,6 +548,51 @@ function decideRebuild(partition, history, settings) {
       'Keep the rebuild if overlap rose; if it did not, raise max_probes instead.'] };
 }
 
+// ── Explanations shared by the Rebuild and Code metrics sub-tabs ─────────────
+// One wording for both tabs, so the two never disagree.
+
+function vopsTabLink(id, label) {
+  return `<a class="vops-crumb" onclick="switchVopsTab('${id}')">${esc(label)}</a>`;
+}
+
+function explainDrift() {
+  return `
+      <p><b>What centre drift measures.</b> Chunks are grouped into <b>postings</b>. Each posting has a <b>centre</b>, which is a
+        point in the middle of its chunks. A search reads only the postings whose centres are closest to the query. Each chunk is
+        stored as a short <b>code</b> (1, 2 or 4 bits per dimension). The code describes the chunk's position relative to one
+        centre: the centre of the posting where the chunk was first stored.</p>
+      <p>When maintenance (a split, a merge or a rebuild) moves a chunk to another posting, its code is not rewritten. It still
+        refers to its original centre. Search scores the code against that original centre, so the result is still correct.
+        Centre drift measures how far the chunk's current centre is from its original one. A drift of 0 means the chunk has not
+        moved. A higher drift means the chunk has moved further from where its code was written. A code does not become less
+        precise when its chunk moves. A code rewritten against the current centre would probably be more precise, but drift does
+        not measure by how much. Only re-embedding (vector reindex-all) rewrites the codes and resets drift to 0.</p>`;
+}
+
+function explainRebuild() {
+  return `
+      <p><b>What a rebuild does.</b> A rebuild reorganises all the postings. It calculates a new set of centres from the chunks
+        in the store. It works from the chunks' codes, because their original embeddings are not stored. It then moves each
+        chunk into the posting with the closest new centre. It does not call the embedding
+        service, and it does not rewrite any codes. Each code still refers to the centre it was written against, and that
+        original centre is kept exactly as it was: it is not recalculated. Only the location of each chunk changes.</p>
+      <p>Why this helps: postings that grew one split at a time are not perfectly arranged. Some good matches end up in postings
+        that a search does not read. After a rebuild, more of them are in the postings that searches do read. You see the
+        difference most when searches read only a small share of the postings. To measure it, run a recall check before and after
+        the rebuild.</p>`;
+}
+
+function explainCompare() {
+  return `
+      <p><b>How drift and a rebuild compare.</b> Drift shows <i>how far</i> chunks have moved since their codes were written. A
+        rebuild changes <i>where</i> chunks are stored, so that searches find the right ones. Because a rebuild moves every chunk
+        without rewriting its code, drift always goes up after a rebuild. This is expected and is not a problem. Do not rebuild
+        because drift is high.</p>
+      <p><b>Example.</b> Before a rebuild, a store might have a mean drift of 0.30 and a foreign share of 75% (the share of
+        chunks whose code was written against a different centre from the one of the posting they are in now). After the
+        rebuild, it might show a drift of about 0.48 and a foreign share of 100%, because every chunk has moved. Its recall check stays the same or improves.</p>`;
+}
+
 // ── Decision sub-tab ─────────────────────────────────────────────────────────
 function renderVopsDecision() {
   const p = vops.partition ?? {};
@@ -562,6 +608,70 @@ function renderVopsDecision() {
   const rb = p.rebuild;
   const seed = latest?.data?.seed ?? 24301; // the server's default seed (0x5eed)
   return `
+    <div class="admin-card vops-wide vops-explain">
+      <div class="admin-card-title">WHAT A REBUILD DOES, AND HOW TO DECIDE</div>
+      ${explainRebuild()}
+      <p><b>When to run a rebuild.</b> Nothing starts a rebuild automatically: you decide when to run one. A rebuild is worth
+        trying when all three of these are true:</p>
+      <ul>
+        <li>Searches read only part of the store. Each search reads up to max_probes postings, so this is the case when the
+          store has more postings than max_probes. Right now, each search reads ${fmt(probes)} of this store's
+          ${fmt(p.postings)} postings.</li>
+        <li>A recall check at the store's own settings is below its threshold.</li>
+        <li>The store's documents are indexed: its embedding queue (on the Overview tab) is empty or nearly empty, for example
+          once a bulk load has finished. A rebuild fits its centres to the chunks stored at that moment.</li>
+      </ul>
+      <p>You cannot tell in advance from how the data arrived whether a rebuild will help, so measure it with the recall check
+        (below). In tests, a rebuild gained up to a few points of overlap when searches read 1–5% of the postings, and made no
+        difference to ranking at the default settings.</p>
+      <p>A rebuild is not needed:</p>
+      <ul>
+        <li>when every search already reads the whole store;</li>
+        <li>when the recall check is already at or above its threshold;</li>
+        <li>because centre drift is high (see the ${vopsTabLink('codes', 'Code metrics')} tab);</li>
+        <li>usually, just because many documents were deleted: merges keep the postings in shape as documents go.</li>
+      </ul>
+      <p>On a large store, prefer a quiet time. A rebuild's k-means step uses up to two CPU cores, and the rebuild then moves
+        every chunk once. It takes seconds for tens of thousands of chunks and a few minutes for hundreds of thousands. It
+        cannot start while another vector job of the store is running, such as a vector reindex.</p>
+      ${explainCompare()}
+      <p><b>Measuring a rebuild with the recall check.</b> The recall check is how you see what a rebuild changed. Run it once
+        before the rebuild and once after, and keep everything else the same, so that the rebuild is the only difference
+        between the two results.</p>
+      <ol>
+        <li><b>Before the rebuild.</b> Run a recall check. Leave Min probes and Max probes empty, so that the check uses the
+          store's own settings. Note the seed and the overlap@10.</li>
+        <li><b>Rebuild.</b> Start the rebuild, and wait until its state shows <code>done</code>.</li>
+        <li><b>After the rebuild.</b> Run the check again with the same seed and the same number of queries, and again leave
+          Min probes and Max probes empty. The Seed field already holds the seed of the last check.</li>
+        <li><b>Compare.</b> The box at the top of this tab compares the two checks for you and shows how many points
+          overlap@10 moved. A rise of 1 point or more means the rebuild helped. A smaller change means the postings were not
+          what was losing results: searches read too few of them. Run the check with a larger Max probes, and if that reaches
+          the threshold, raise the store's max_probes.</li>
+      </ol>
+      <p>Two checks can only be compared if they used the same seed, the same query source and the same max_probes. The box
+        ignores checks that differ. The check prefers real queries, taken from the query cache. Searches made between the two
+        checks can change that sample slightly. With fewer than ${vops.server?.recall_check?.min_cached_queries ?? 20} cached
+        queries, the check uses stored chunks as queries instead. These are a weaker signal. They are also picked from the
+        postings, which a rebuild replaces, so the checks before and after it will not use exactly the same chunks.</p>
+      <p><b>Notes: why recall is measured, and what to do about it.</b></p>
+      <ul>
+        <li><b>What the recall check does.</b> It runs the same sample of queries twice. The first run is a normal search. The
+          second run reads every posting, which shows the results a search would give if it read everything. Overlap@10 is the
+          share of those top 10 results that the normal search also found. A rebuild can raise this number. The check does not
+          call the embedding service.</li>
+        <li><b>When a rebuild can help.</b> Only when a search reads fewer postings than the store has. If max_probes is equal to
+          or larger than the number of postings, every search already reads the whole store. A rebuild cannot change its results
+          then.</li>
+        <li><b>While a rebuild runs.</b> It runs in the background, and searches and writes carry on as normal. You can cancel it
+          in Admin → Lifecycle until its k-means step has finished. When it ends, normal maintenance splits any posting that is
+          too large and merges any that is too small.</li>
+        <li><b>Drift.</b> A rebuild always raises centre drift. This is expected, and drift is not a reason to rebuild. To lower
+          drift, re-embed the store (vector reindex-all). The ${vopsTabLink('codes', 'Code metrics')} tab explains what drift
+          measures and why it is tracked.</li>
+      </ul>
+    </div>
+
     <div class="vops-decision ${levelCls}">
       <div class="vops-decision-title">${esc(dec.title)}</div>
       <div class="vops-decision-text">${esc(dec.text)}</div>
@@ -606,6 +716,7 @@ function renderVopsDecision() {
     </div>
 
     ${shown ? renderCheckResult(shown, `${vops.lastCheck ? 'Result of the check just run' : `Last recorded check (${ago(latest.recorded_at_ms)})`}${shown.max_probes !== maxProbes ? ` — what-if at max_probes ${fmt(shown.max_probes)}` : ''}`) : ''}
+
   `;
 }
 
@@ -716,7 +827,7 @@ function confirmVopsRebuild() {
   openModal(`
     <h3 style="margin-bottom:12px">Rebuild the partition of ${esc(vops.ns)}?</h3>
     <ul class="vops-modal-list">
-      <li>k-means fits ${want ? fmt(Number(want)) : `${fmt(p.postings)} (as now)`} postings on all ${fmt(p.chunks)} stored chunks, then every chunk moves to its nearest new posting.</li>
+      <li>k-means fits ${want ? fmt(Number(want)) : `${fmt(p.postings)} (as now)`} postings on the codes of all ${fmt(p.chunks)} stored chunks (the original embeddings are not stored), then every chunk moves to its nearest new posting.</li>
       <li>No embedding calls and no re-encoding: centre drift will <b>rise</b>.</li>
       <li>Searches and writes continue. Measured: about 7 s for 23k chunks, 150 s for 173k, on 2 threads.</li>
       <li>${lc ? `Your last recall check used seed ${lc.data.seed ?? '—'} and max_probes ${fmt(lc.data.max_probes)}: run it again with the same values afterwards to see what the rebuild gained.`
@@ -838,16 +949,23 @@ function renderVopsCodes() {
   return `
     <div class="admin-card vops-wide vops-explain">
       <div class="admin-card-title">WHAT THESE MEASURE, AND WHAT THEY DO NOT</div>
-      <p>Every chunk is stored as a <b>code</b> (1, 2 or 4 bits per dimension, the store's <code>pass1_bits</code>): its direction relative to a <b>centre</b>, the centre of the posting it was
-        written into. When maintenance (a split, merge or rebuild) moves a chunk to another posting, the code is <b>not</b>
-        re-encoded: it keeps its own centre, and search scores it against that centre, so results stay correct. What changes is
-        precision: a code encoded against a centre far from where it now sits is a coarser approximation.</p>
+      ${explainDrift()}
+      ${explainRebuild()}
+      ${explainCompare()}
+      <p><b>Notes: why these are measured, and what to do about them.</b></p>
       <ul>
-        <li><b>Centre drift</b> measures that distance (0 = at home). It is a signal for <b>re-embedding</b> (vector reindex-all,
-          which encodes every chunk against its current posting), never for a rebuild.</li>
-        <li><b>A rebuild raises drift</b>: it moves every chunk without re-encoding (measured 0.28–0.40 before, 0.45–0.51 after).
-          A rebuild improves which posting a chunk is in, i.e. recall at small read shares; the recall check measures that.</li>
-        <li>So far drift has cost no measurable ranking (simulated). These numbers are here to watch, not to act on by threshold.</li>
+        <li>These metrics show how far chunks have moved from the centres their codes were written against. They keep that
+          separate from how well the postings are arranged, which is what a rebuild changes and the recall check measures.</li>
+        <li>In tests, chunks that had moved did not reduce recall or ranking quality, and recall still rose after a rebuild even
+          though drift went up. No drift level is known to cause harm, so there is no threshold to act on. Use these numbers to
+          keep an eye on the index.</li>
+        <li>If you want to lower drift, re-embed the store (vector reindex-all). It writes every code again against the centre of
+          the posting its chunk is in now, which brings drift back close to 0. Re-embedding calls the embedding service for every
+          document, so it takes far longer than a rebuild.</li>
+        <li>The re-encode candidates below are the postings with the highest drift: the ones where rewriting codes would change the
+          most.</li>
+        <li>To decide whether a rebuild would help, and to measure what it gained, use the ${vopsTabLink('decision', 'Rebuild')}
+          tab.</li>
       </ul>
       <p class="text-muted">Computing them reads every chunk code of the store (seconds on large stores). Each computation is
         recorded in the history, so the latest values below need no recomputation.</p>
