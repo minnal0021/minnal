@@ -15,6 +15,15 @@
 //! `parking_lot` lock, never held across an `.await`; audit records are
 //! written after it is released.
 //!
+//! **Reads of a record take the lock too** ([`Jobs::get`], [`Jobs::list`],
+//! [`Jobs::live`]), so a reader sees a job and its namespace's state in step:
+//! never a job that has ended while the namespace is still in
+//! `IndexMaintenance`, which a caller that saw the end and then dropped the
+//! store would be refused for. The lock covers I/O here (the record write and
+//! the state write, a WAL fsync each), so a reader can wait for up to those
+//! two fsyncs of one start or finish; readers are admin views and job bodies
+//! between batches, never a document read or write.
+//!
 //! A drop and a start race through the state alone: a drop moves `Created` to
 //! `Deleting`, a start `Created` (or `IndexMaintenance`) to
 //! `IndexMaintenance`; whichever moves first wins, and the other is refused.
@@ -123,7 +132,7 @@ impl Jobs {
             namespace: namespace.to_owned(),
         })?;
         state.admit(namespace)?;
-        if let Some((running, _)) = self.live(key.namespace)?.into_iter().find(|(k, _)| conflicts(k.kind, key.kind)) {
+        if let Some((running, _)) = self.live_locked(key.namespace)?.into_iter().find(|(k, _)| conflicts(k.kind, key.kind)) {
             return Err(LifecycleError::JobConflict {
                 namespace: namespace.to_owned(),
                 job: host.job_name(namespace, key.kind),
@@ -246,13 +255,17 @@ impl Jobs {
     }
 
     /// Job `key`'s status, `None` with no record. A memory read that parses
-    /// nothing, for the checks a query makes.
+    /// nothing, for the checks a query makes. It takes no lock, so unlike
+    /// [`get`](Self::get) it can show a job ended before its namespace has
+    /// left `IndexMaintenance`.
     pub fn status(&self, key: JobKey) -> Result<Option<BuildStatus>, LifecycleError> {
         self.records.status(key)
     }
 
-    /// Job `key`'s record, live or ended.
+    /// Job `key`'s record, live or ended, read under the namespace's lock (see
+    /// the module docs, *Reads of a record take the lock too*).
     pub fn get(&self, key: JobKey) -> Result<Option<JobRecord>, LifecycleError> {
+        let _g = self.lock(key.namespace);
         self.records.get(key)
     }
 
@@ -280,8 +293,23 @@ impl Jobs {
         Ok(())
     }
 
-    /// Every job of `namespace` with a record, live or ended, in key order.
+    /// Every job of `namespace` with a record, live or ended, in key order,
+    /// read under the namespace's lock.
     pub fn list(&self, namespace: NamespaceId) -> Result<Vec<(JobKey, JobRecord)>, LifecycleError> {
+        let _g = self.lock(namespace);
+        self.list_locked(namespace)
+    }
+
+    /// The live jobs of `namespace`, in key order, read under the namespace's
+    /// lock.
+    pub fn live(&self, namespace: NamespaceId) -> Result<Vec<(JobKey, JobRecord)>, LifecycleError> {
+        let _g = self.lock(namespace);
+        self.live_locked(namespace)
+    }
+
+    /// [`list`](Self::list), its caller holding the namespace's lock (which
+    /// is not reentrant).
+    fn list_locked(&self, namespace: NamespaceId) -> Result<Vec<(JobKey, JobRecord)>, LifecycleError> {
         self.records
             .keys_of(namespace)
             .into_iter()
@@ -289,9 +317,9 @@ impl Jobs {
             .collect()
     }
 
-    /// The live jobs of `namespace`, in key order.
-    pub fn live(&self, namespace: NamespaceId) -> Result<Vec<(JobKey, JobRecord)>, LifecycleError> {
-        Ok(self.list(namespace)?.into_iter().filter(|(_, r)| r.is_live()).collect())
+    /// [`live`](Self::live), its caller holding the namespace's lock.
+    fn live_locked(&self, namespace: NamespaceId) -> Result<Vec<(JobKey, JobRecord)>, LifecycleError> {
+        Ok(self.list_locked(namespace)?.into_iter().filter(|(_, r)| r.is_live()).collect())
     }
 
     /// Put `namespace`'s state in step with its records after a restart, and
@@ -299,7 +327,7 @@ impl Jobs {
     /// back to `Created`; created with some, it goes to `IndexMaintenance`.
     pub fn repair<H: LifecycleHost>(&self, host: &H, namespace: &str, id: NamespaceId) -> Result<Vec<JobKey>, H::Error> {
         let _g = self.lock(id);
-        let live: Vec<JobKey> = self.live(id)?.into_iter().map(|(k, _)| k).collect();
+        let live: Vec<JobKey> = self.live_locked(id)?.into_iter().map(|(k, _)| k).collect();
         match (host.state(namespace), live.is_empty()) {
             (Some(NamespaceState::IndexMaintenance), true) => {
                 host.transition(namespace, &[NamespaceState::IndexMaintenance], NamespaceState::Created)?;
@@ -315,7 +343,7 @@ impl Jobs {
     /// Move `namespace` back to `Created` if it is in maintenance with no live
     /// job. Caller holds `lock`.
     fn leave_if_idle<H: LifecycleHost>(&self, host: &H, namespace: &str, id: NamespaceId) -> Result<(), H::Error> {
-        if host.state(namespace) == Some(NamespaceState::IndexMaintenance) && self.live(id)?.is_empty() {
+        if host.state(namespace) == Some(NamespaceState::IndexMaintenance) && self.live_locked(id)?.is_empty() {
             host.transition(namespace, &[NamespaceState::IndexMaintenance], NamespaceState::Created)?;
         }
         Ok(())

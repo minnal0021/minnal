@@ -154,7 +154,10 @@ store's jobs across both writes: without it an end could see no live job, a
 start write its record and find the store still in maintenance, and the end
 then move it to `created` with a job running. The locks are striped by store,
 so jobs of different stores seldom wait for each other's writes, and audit
-records are written after the lock is released. A job started and then
+records are written after the lock is released. Reading a job's record takes
+the same lock, so a reader never sees a job that has ended while its store is
+still in `index_maintenance`: a client that sees a job end can drop the store
+at once. A read waits at most for one start's or end's two writes. A job started and then
 refused before any of its work ran (turning semantic search off failed a
 check) is withdrawn: its record is removed, and the audit log says why
 (`job_withdrawn`). A crash between the two writes leaves a state that
@@ -246,6 +249,7 @@ truth; the audit log is the history.
 | A failed or panicking task runs again; past the limit it parks | `a_failed_or_panicked_task_is_run_again`, `a_failed_or_panicked_job_is_run_again` |
 | A restart picks up creations, drops and jobs, and records it | `what_a_crash_left_is_picked_up_at_start` |
 | The records win over a state a crash left behind | `the_governor_frees_a_store_left_in_maintenance_with_no_job` |
+| A job is never seen ended while its store is still in maintenance | `a_job_is_never_seen_ended_while_its_namespace_is_in_maintenance` |
 | A drop or job asked for the moment the last task ended runs, queued, not refused | `a_drop_the_moment_a_job_ends_is_run`, `a_job_the_moment_a_creation_ends_is_run`, `a_drop_the_moment_a_build_ends_finishes` |
 | A task asked for again while it runs runs again | `a_task_asked_for_again_while_it_runs_runs_again` |
 | A store parked in its creation can be dropped | `a_store_parked_in_its_creation_can_be_dropped` |
