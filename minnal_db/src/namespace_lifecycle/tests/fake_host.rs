@@ -29,6 +29,10 @@ pub(super) struct FakeHost {
     pub states: Mutex<HashMap<String, (NamespaceState, NamespaceId)>>,
     pub scripts: Mutex<HashMap<Task, Script>>,
     pub runs: Mutex<HashMap<Task, u32>>,
+    /// When set, the next state change first sends on the channel, then
+    /// takes this long: a slow state write (a WAL fsync on a real disk), held
+    /// open so a test can look at the registry meanwhile.
+    pub slow_transition: Mutex<Option<(std::sync::mpsc::Sender<()>, Duration)>>,
     pub jobs: Arc<Jobs>,
     /// Kept for the records' namespace.
     _db: AsyncDb,
@@ -47,6 +51,7 @@ impl FakeHost {
             states: Mutex::default(),
             scripts: Mutex::default(),
             runs: Mutex::default(),
+            slow_transition: Mutex::default(),
             jobs: Arc::new(Jobs::new(
                 records,
                 Arc::new(
@@ -114,6 +119,11 @@ impl LifecycleHost for FakeHost {
     }
 
     fn transition(&self, namespace: &str, from: &[NamespaceState], to: NamespaceState) -> Result<NamespaceState, LifecycleError> {
+        let slow = self.slow_transition.lock().take();
+        if let Some((started, takes)) = slow {
+            started.send(()).unwrap();
+            std::thread::sleep(takes);
+        }
         let mut states = self.states.lock();
         let (state, _) = states.get_mut(namespace).ok_or_else(|| LifecycleError::NotFound {
             namespace: namespace.to_owned(),

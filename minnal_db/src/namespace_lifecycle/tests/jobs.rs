@@ -24,6 +24,32 @@ async fn a_job_moves_its_namespace_to_maintenance_and_back() {
     assert_eq!(status(&host, key), BuildStatus::Complete, "the record is kept for the views");
 }
 
+/// A reader never sees a job that has ended while its namespace is still in
+/// maintenance: a finish writes the record, then the state, and a read of the
+/// record waits for both. On a real disk the state write is a WAL fsync, and a
+/// caller that saw the job end and then dropped the store was refused for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_is_never_seen_ended_while_its_namespace_is_in_maintenance() {
+    let host = FakeHost::new().await;
+    let id = host.add("s", NamespaceState::Created);
+    let key = host.start("s", BUILD_7).unwrap();
+    let (started, in_transition) = std::sync::mpsc::channel();
+    *host.slow_transition.lock() = Some((started, std::time::Duration::from_millis(300)));
+    let finishing = {
+        let host = std::sync::Arc::clone(&host);
+        std::thread::spawn(move || host.jobs.finish(&*host, "s", key, Ok(())).unwrap())
+    };
+    // The finish has written the record and is in its state write.
+    in_transition.recv().unwrap();
+
+    let record = host.jobs.get(key).unwrap().unwrap();
+    assert_eq!(record.status, BuildStatus::Complete);
+    assert_eq!(host.state("s"), Some(NamespaceState::Created), "get waited for the state write");
+    assert!(host.jobs.live(id).unwrap().is_empty());
+    assert!(host.jobs.list(id).unwrap().iter().all(|(_, r)| !r.is_live()));
+    finishing.join().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_namespace_stays_in_maintenance_until_its_last_job_ends() {
     let host = FakeHost::new().await;
