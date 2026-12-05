@@ -736,12 +736,14 @@ does:
 - **free**: a lookup in a list of booleans, the floor;
 - **key set**: a hash set of the matching keys, which is what a predicate
   matching at most 10,000 documents becomes;
-- **row map**: the field index's bitmap reached through the store's row map,
-  which is what a broader predicate becomes in a store keyed by `str`,
-  `uuid` or `u128`. Each lookup reads the row map under its read lock. (A
-  `u64` store derives the row id from the key, with no lookup.) Predicates
-  keeping 20% and 60% of the documents are built on a namespace of their own
-  over the eval's keys.
+- **row map**: what a broader predicate becomes in a store keyed by `str`,
+  `uuid` or `u128`. A field index does not record documents by key but by
+  row id, a small number each document is given in the order it was first
+  written, and the store's row map turns a key into its row id. The check
+  looks the entry's key up in the row map, under the map's read lock, and
+  tests the row id against the predicate's bitmap. (A `u64` store computes
+  the row id from the key, with no lookup.) Predicates keeping 20% and 60% of
+  the documents are built on a namespace of their own over the eval's keys.
 
 At 256 postings, per query at the median:
 
@@ -761,24 +763,33 @@ Per entry, the check costs:
 | row map, 60% | 18 ns | 28 ns | 2.7 ns |
 
 The row map's check was no faster on the thread pool than on one thread.
-Every scoring thread took the same read lock for every entry, and the
-threads queued on the lock's shared counter. In a whole search at 256
-postings, the 60% row-map predicate added 0.61 ms to a 3.64 ms search, 17%.
+Pass 1 scores entries on every thread of the pool at once, and each check
+took the row map's read lock on its own. Taking even a read lock writes to a
+counter inside the lock, and with every thread writing to that one counter,
+the threads waited on each other for it. In a whole search at 256 postings,
+the 60% row-map predicate added 0.61 ms to a 3.64 ms search, 17%.
 
 ### 4b. The check: one lock per batch (built)
 
-Each of Pass 1's scoring tasks now takes its entries 1,024 at a time,
-checks the batch with one call, then scores the entries that passed. The
-row-map filter takes its lock once per call (`RowFilter::contains_each`,
-through the `DocFilter` trait in `service/doc_filter.rs`). The lock still
-covers only in-memory lookups, about 20 µs of them per hold, so a write that
-needs the row map waits no longer than that.
+Each of Pass 1's scoring tasks takes its entries 1,024 at a time, in three
+steps:
 
-The check now costs 2.7 ns per entry on the pool, about what the key set
-costs. In a whole search at 256 postings the 60% row-map predicate adds
-0.10 ms, against 0.61 ms before; at 64 postings the difference is within
-noise, against 0.30 ms before. The results do not change: a batch checks
-each document as one check did.
+1. It collects the document keys of the batch's entries.
+2. It checks them all with one call (`RowFilter::contains_each`, reached
+   through the `DocFilter` trait in `service/doc_filter.rs`). For the row
+   map, that call takes the read lock once, looks up all 1,024 keys, and
+   releases it.
+3. It scores the entries that passed.
+
+The check costs 2.7 ns per entry on the pool, about what the key set costs.
+In a whole search at 256 postings the 60% row-map predicate adds 0.10 ms,
+where a lock per entry added 0.61 ms; at 64 postings the difference is
+within noise, where a lock per entry added 0.30 ms. The results are the
+same either way: a batch checks each document exactly as a single check
+does.
+
+Holding the lock for a whole batch has a cost outside the search: writes to
+the store wait for it. Section 4c measures that wait.
 
 The check sits inside the scoring task, not in a pass of its own before
 scoring: such a pass walks the entries a second time, and measured, that
@@ -795,6 +806,111 @@ check, all 31,600 checks of a search at 256 postings cost about 0.09 ms, so
 lazy checks have almost nothing left to save. They would also move the check
 after scoring, which the pre-filter rule (checked per entry, before scoring)
 does not allow. They are not built.
+
+### 4c. What the batched check costs writes (measured)
+
+The row map is shared by searches and writes. A filtered search only reads
+it, but every put to an indexed `str`, `uuid` or `u128` store resolves its
+key's row id under the map's **write** lock, whether the key is new or not
+(`KVStore::resolve_row_id_alloc`). The lock is needed because a write can
+change the map under a reader: it can add a slot, grow the key bytes into a
+new mapping, or double the slot table, and the last two unmap memory a
+reader may still be reading.
+
+A write cannot take the write lock while any search holds the read lock, so
+it waits for every batch check in progress. The lock is fair: once a write
+is waiting, a search that asks for the read lock waits behind it. A write
+therefore never waits for checks that start after it, only for those
+already running. How long those take is the question, and it is not 1,024
+times the cost of one lookup. On a busy pool, the thread holding the lock
+shares its core and caches with scoring, and it can be descheduled while it
+holds the lock.
+
+**How it was measured.** The frozen eval measures it on FiQA
+(`MINNAL_BENCH_ROW_MAP_WAIT=1`, `eval/frozen_eval/row_map_wait.rs`; 57,600
+documents, a 32-core host, tmpfs, commit `b86b9bc`, one run of 5 s per
+setting):
+
+- Four writer threads each resolve an existing document's row id and then
+  pause 250 µs, about 13,000 writes a second in all. Each resolve is timed
+  whole: the wait for the lock plus one lookup, about 0.4 µs.
+- 1, 4 or 16 search threads run fixed-probe searches at 256 postings back to
+  back, with a predicate keeping 60% of the documents. Past four, searches
+  queue at the scoring gate, so 16 keeps the pool fully busy.
+- As a control, the same writers write to a second store whose row map no
+  search reads. That shows the wait a busy machine causes by itself.
+
+**The wait is the lock's.** With Pass 1's batches of 1,024 entries, a write
+waits (µs):
+
+| Searches running | p50 | p99 | p99.9 | Writes over 5 µs | p99, writes to another store |
+|--:|--:|--:|--:|--:|--:|
+| 0 | 0.4 | 1.1 | 1.6 | 0.01% | |
+| 1 | 0.4 | 53 | 90 | 12% | 1.5 |
+| 4 | 0.7 | 298 | 678 | 24% | 2.5 |
+| 16 | 44 | 1,313 | 2,287 | 63% | 3.2 |
+
+Writes to the other store wait no more than writes with no search running,
+so the waits in the main columns come from the shared lock, not from a busy
+CPU. A search's hold is longer than its lookups alone. With no writers, a
+batch's hold is 28 µs at the median with one search and 55 µs with 16, and
+its p99 is 62 µs and 207 µs. With writers, the hold's p99 rises to 93, 420
+and 1,512 µs at 1, 4 and 16 searches. A search that asks for the lock while
+a write is queued waits too, and that wait is timed as part of its hold.
+
+**Smaller batches shorten the wait, up to a point.** The same runs with
+Pass 1's 1,024 entries checked in smaller batches, one hold of the lock per
+batch (a batch of 1 is a lock per entry):
+
+| Entries per hold | Write p99 at 1 / 4 / 16 searches, µs | Write p50 at 16, µs | Searches a second at 16 | Search p50 at 1, ms |
+|--:|--:|--:|--:|--:|
+| 1,024 | 53 / 298 / 1,313 | 44 | 648 | 3.46 |
+| 128 | 17 / 85 / 1,065 | 9.0 | 647 | 3.42 |
+| 16 | 4.4 / 45 / 922 | 1.5 | 645 | 3.54 |
+| 1 | 1.9 / 64 / 592 | 1.5 | 482 | 4.35 |
+
+From 1,024 entries down to 16, the searches lose nothing measurable, and the
+waits at one and four searches shrink about tenfold. A lock per entry costs
+the searches a quarter of their throughput at 16 searches, and 0.9 ms of
+median latency at one: the cost that made Part 4b batch the check. With
+the pool fully busy, the p99 stays near a millisecond at every batch size,
+a lock per entry included. There, some thread holds the read lock nearly all
+the time, and only a lookup that takes no lock would remove that tail.
+
+**The writes cost the searches nothing measurable.** At 1,024 entries per
+hold, a search's median latency is the same with and without the writers:
+3.46 against 3.44 ms at one search, 6.76 against 6.60 at four, and 24.57
+against 24.55 at 16.
+
+**Who pays.** Only writes to a store keyed by `str`, `uuid` or `u128` wait,
+and only while that same store serves filtered searches whose predicate
+matches more than 10,000 documents (a smaller one becomes a key set, which
+takes no lock). The wait comes before the write takes its bucket lock, so
+it delays that write alone, not the writes queued behind it. Against a
+write's own cost, a WAL fsync of about 0.7 ms on this host's NVMe, the
+median wait is negligible. The p99 of 1.3 ms under a fully busy pool is
+not.
+
+**Not measured:**
+- whole puts on a real disk;
+- repeated runs (each figure here is from one run);
+- inserts of new keys, which also grow the map; past 70% full, an insert
+  doubles the slot table under the write lock, and every search's checks
+  wait for that.
+
+**Options, not built:**
+- Check 16 to 128 entries per hold instead of 1,024 (`CHECK_BATCH`). This
+  keeps the search cost of 1,024 and cuts the waits at light load about
+  tenfold. It does not remove the tail under a fully busy pool.
+- Make the row map readable without a lock:
+  - reserve each mapping's address space once, so growing it never moves
+    it;
+  - keep a replaced slot table alive until the readers that started before
+    the swap have left;
+  - write each slot's id last, as an atomic store with release ordering.
+
+  This removes the wait entirely, at the cost of a sizeable change to
+  `field_index`.
 
 ### 4a. The code reads: not built
 
@@ -1022,6 +1138,10 @@ them.
 6. **Wave sizing.** A quarter of headroom over the estimate, and each wave at
    least half of everything read so far (built), or other factors? The
    sweep's wave counts can settle this.
+7. **Entries per hold of the row map's lock.** 1,024 (built), or 16 to 128,
+   which cut a write's wait about tenfold at light search load for no
+   measured search cost (4c)? Neither removes a tail near 1 ms under a fully
+   busy pool; only a row map read without a lock would.
 
 ## Prior art
 

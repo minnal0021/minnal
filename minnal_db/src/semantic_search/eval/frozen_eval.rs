@@ -43,6 +43,10 @@
 //! chunks (*Placement*), after growing and, with a rebuild, after it.
 //! `MINNAL_BENCH_ADAPTIVE=1` then compares fixed and adaptive probes on the
 //! same index, with and without a predicate ([`adaptive`]).
+//! `MINNAL_BENCH_INLINE_COST=1` measures what an inline filtered search spends
+//! per entry ([`inline_cost`]), and `MINNAL_BENCH_ROW_MAP_WAIT=1` how long
+//! writes wait for the row map while filtered searches read it
+//! ([`row_map_wait`]); both need `doc-store`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -69,6 +73,8 @@ use crate::{AsyncDb, DbConfig};
 mod adaptive;
 #[cfg(feature = "doc-store")]
 mod inline_cost;
+#[cfg(feature = "doc-store")]
+mod row_map_wait;
 
 const NS: &str = "bench";
 /// Documents indexed concurrently (quantisation + upsert).
@@ -1043,7 +1049,7 @@ async fn eval_frozen() {
         eprintln!("\n{md}");
     }
     #[cfg(feature = "doc-store")]
-    if env_or("MINNAL_BENCH_INLINE_COST", "0") == "1" {
+    {
         let cost = inline_cost::InlineCost {
             db: &db,
             config: &config,
@@ -1052,9 +1058,16 @@ async fn eval_frozen() {
             frozen: &frozen,
             deleted: &deleted,
         };
-        let md = cost.run().await;
-        std::fs::write(out_dir.join(format!("{stem}.inline_cost.md")), &md).unwrap();
-        eprintln!("\n{md}");
+        if env_or("MINNAL_BENCH_INLINE_COST", "0") == "1" {
+            let md = cost.run().await;
+            std::fs::write(out_dir.join(format!("{stem}.inline_cost.md")), &md).unwrap();
+            eprintln!("\n{md}");
+        }
+        if env_or("MINNAL_BENCH_ROW_MAP_WAIT", "0") == "1" {
+            let md = cost.row_map_wait().await;
+            std::fs::write(out_dir.join(format!("{stem}.row_map_wait.md")), &md).unwrap();
+            eprintln!("\n{md}");
+        }
     }
     db.shutdown().await.unwrap();
 }

@@ -88,7 +88,7 @@ impl InlineCost<'_> {
     /// Run the measurement and return its report.
     pub(super) async fn run(&self) -> String {
         let live: Vec<usize> = (0..self.deleted.len()).filter(|&d| !self.deleted[d]).collect();
-        let (filter_ns, field) = self.filter_namespace(&live).await;
+        let (filter_ns, field) = self.filter_namespace(&live, FILTER_NS).await;
         let coordinator = self.db.coordinator_for_test();
         let rows = |predicate: &str| coordinator.query_filter(filter_ns, predicate).expect("predicate").0;
         let (twenty, sixty): (RowFilter, RowFilter) = (rows("b < 2"), rows("b < 6"));
@@ -212,11 +212,12 @@ impl InlineCost<'_> {
         md
     }
 
-    /// A namespace holding every live document's key, with an `Int` field `b`
-    /// = the document's row mod 10, indexed: `b < 2` keeps 20% of the
-    /// documents, `b < 6` 60%, spread evenly over the partition.
-    async fn filter_namespace(&self, live: &[usize]) -> (crate::namespace::NamespaceId, &'static str) {
-        let ns = self.db.namespace(FILTER_NS.to_string()).await.expect("namespace");
+    /// A namespace `name` holding every live document's key, with an `Int`
+    /// field `b` = the document's row mod 10, indexed: `b < 2` keeps 20% of the
+    /// documents, `b < 6` 60%, spread evenly over the partition. Its row ids
+    /// come from a row map, as in a `str`, `uuid` or `u128` store.
+    pub(super) async fn filter_namespace(&self, live: &[usize], name: &str) -> (crate::namespace::NamespaceId, &'static str) {
+        let ns = self.db.namespace(name.to_string()).await.expect("namespace");
         let coordinator = self.db.coordinator_for_test();
         let field = coordinator.register_index_field(ns.id(), "b", IndexValueType::Int).expect("field");
         let extractor: ExtractorFn = Arc::new(|bytes: &[u8]| Some(IndexValue::Int(i64::from(*bytes.first()?))));
@@ -252,7 +253,7 @@ impl InlineCost<'_> {
 }
 
 /// The eval's key for document row `d`.
-fn key(d: usize) -> Vec<u8> {
+pub(super) fn key(d: usize) -> Vec<u8> {
     (d as u64).to_be_bytes().to_vec()
 }
 
