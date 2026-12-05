@@ -8,6 +8,14 @@
 //! at which the waves so far found documents, and repeats until it has the
 //! target, has read `probe_ceiling` postings, or has read every posting.
 //! [`Waves`] plans the waves and [`Found`] collects the documents they find.
+//!
+//! Reading on never costs a document a fixed probe would have found: Pass 1's
+//! cut to `first_pass_top_k` keeps every document with an entry in the
+//! `max_probes` nearest postings before any found further out ([`Protected`]).
+//! The cut ranks by Pass 1's coarse estimate, so without that, a later wave's
+//! documents could push out one the fixed probe handed to Pass 2. Only the
+//! cut changes: the waves still stop on every document found, and Pass 2
+//! still gets at most `first_pass_top_k`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -57,6 +65,10 @@ pub(super) struct Waves<'a, L: IvfLayout + ?Sized> {
     exact_switch: Option<usize>,
     /// Whether the waves stopped for that reason.
     switched: bool,
+    /// The postings a fixed probe reads, when the first wave read more than
+    /// them (it can only without a predicate); `None` when the first wave is
+    /// exactly those postings.
+    fixed: Option<HashSet<u32>>,
 }
 
 impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
@@ -74,6 +86,7 @@ impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
             waves: 0,
             exact_switch: None,
             switched: false,
+            fixed: None,
         }
     }
 
@@ -116,8 +129,23 @@ impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
                     planned += self.layout.posting_entries(p).unwrap_or(0);
                 }
             }
+            if ids.len() > chosen.len() {
+                self.fixed = Some(chosen);
+            }
         }
         ids
+    }
+
+    /// Which documents of the wave just [recorded](Self::record) the cut keeps
+    /// first: those with an entry in a posting a fixed probe reads. That is
+    /// every document of the first wave, unless it read further (then those
+    /// in the fixed probe's postings), and none of a later one.
+    pub(super) fn protected(&self) -> Protected {
+        match (self.waves, &self.fixed) {
+            (1, None) => Protected::All,
+            (1, Some(fixed)) => Protected::InPostings(fixed.clone()),
+            _ => Protected::Nothing,
+        }
     }
 
     /// Record a wave just read: its postings and the entries their scan held.
@@ -215,6 +243,32 @@ impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
     }
 }
 
+/// Which of a wave's documents Pass 1's cut keeps before any other: those a
+/// fixed probe would have found (see the module comment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Protected {
+    /// Every document of the wave.
+    All,
+    /// The documents with an entry in one of these postings.
+    InPostings(HashSet<u32>),
+    /// None of them.
+    Nothing,
+}
+
+impl Protected {
+    /// The documents of `scan` this protects, when it is not all or none.
+    fn docs<'s>(&self, scan: &'s SparseScan) -> HashSet<&'s [u8]> {
+        let Self::InPostings(postings) = self else {
+            return HashSet::new();
+        };
+        (0..scan.len())
+            .filter_map(|i| scan.get(i))
+            .filter(|(posting, _, _)| postings.contains(posting))
+            .map(|(_, doc_id, _)| doc_id)
+            .collect()
+    }
+}
+
 /// The documents a search's waves found, each with its per-query-vector maxima
 /// (`max_j ⟨q_i, d_j⟩` over its chunks in every posting read).
 pub(super) enum Found {
@@ -223,10 +277,23 @@ pub(super) enum Found {
     /// One wave, the common case: its scan and its documents, which name
     /// their ids by position in the scan, so no id is copied until a document
     /// survives the cut.
-    OneWave { scan: SparseScan, docs: ScannedDocs },
+    OneWave {
+        scan: SparseScan,
+        docs: ScannedDocs,
+        protected: Protected,
+    },
     /// Several waves: a document can have entries in more than one, so the
-    /// waves are merged by id, keeping each query vector's best chunk.
-    Waves { docs: HashMap<Vec<u8>, Vec<f32>> },
+    /// waves are merged by id, keeping each query vector's best chunk and
+    /// whether any wave protected it.
+    Waves { docs: HashMap<Vec<u8>, FoundDoc> },
+}
+
+/// A document found in one of several waves.
+pub(super) struct FoundDoc {
+    /// Per query vector, its best chunk's estimate.
+    maxes: Vec<f32>,
+    /// Whether the cut keeps it first.
+    protected: bool,
 }
 
 impl Found {
@@ -239,69 +306,101 @@ impl Found {
         }
     }
 
-    /// Add a wave's scan and its scored documents.
-    pub(super) fn add(self, scan: SparseScan, docs: ScannedDocs) -> Self {
+    /// Add a wave's scan and its scored documents, of which `protected` are
+    /// kept first by the cut ([`Waves::protected`]).
+    pub(super) fn add(self, scan: SparseScan, docs: ScannedDocs, protected: Protected) -> Self {
         match self {
-            Self::Nothing => Self::OneWave { scan, docs },
+            Self::Nothing => Self::OneWave { scan, docs, protected },
             Self::OneWave {
                 scan: first,
                 docs: first_docs,
+                protected: first_protected,
             } => {
                 let mut merged = HashMap::with_capacity(first_docs.entries.len() + docs.entries.len());
-                merge(&mut merged, &first, &first_docs);
-                merge(&mut merged, &scan, &docs);
+                merge(&mut merged, &first, &first_docs, &first_protected);
+                merge(&mut merged, &scan, &docs, &protected);
                 Self::Waves { docs: merged }
             }
             Self::Waves { docs: mut merged } => {
-                merge(&mut merged, &scan, &docs);
+                merge(&mut merged, &scan, &docs, &protected);
                 Self::Waves { docs: merged }
             }
         }
     }
 
-    /// The ids of the best `k` documents by their sparse score `S(q, d)`, in
-    /// no particular order: Pass 2 re-scores and ranks them, so an O(n)
-    /// partition is enough (a full sort of every probed document was about
-    /// 4 ms on a 57k-document corpus).
+    /// The ids of the best `k` documents, in no particular order: protected
+    /// documents first, then by their sparse score `S(q, d)`. Pass 2 re-scores
+    /// and ranks them, so an O(n) partition is enough (a full sort of every
+    /// probed document was about 4 ms on a 57k-document corpus).
+    ///
+    /// The protected documents are those a fixed probe would have found, and
+    /// a search reads past those postings only when they hold fewer than `k`
+    /// documents, so every one of them is kept whenever any other document is.
     pub(super) fn into_best(self, k: usize) -> Vec<Vec<u8>> {
         match self {
             Self::Nothing => Vec::new(),
-            Self::OneWave { scan, docs } => {
-                let mut ranked: Vec<(u32, f32)> = docs.scores().collect();
-                keep_best(&mut ranked, k, |d| d.1);
+            Self::OneWave { scan, docs, protected } => {
+                let kept = protected.docs(&scan);
+                let is_protected = |entry: u32| match protected {
+                    Protected::All => true,
+                    Protected::Nothing => false,
+                    Protected::InPostings(_) => scan.get(entry as usize).is_some_and(|(_, id, _)| kept.contains(id)),
+                };
+                let mut ranked: Vec<(u32, bool, f32)> = docs.scores().map(|(entry, score)| (entry, is_protected(entry), score)).collect();
+                keep_best(&mut ranked, k, |d| (d.1, d.2));
                 ranked
                     .iter()
-                    .map(|&(entry, _)| scan.get(entry as usize).map_or_else(Vec::new, |(_, doc_id, _)| doc_id.to_vec()))
+                    .map(|&(entry, _, _)| scan.get(entry as usize).map_or_else(Vec::new, |(_, doc_id, _)| doc_id.to_vec()))
                     .collect()
             }
             Self::Waves { docs } => {
-                let mut ranked: Vec<(Vec<u8>, f32)> = docs.into_iter().map(|(id, maxes)| (id, maxsim_score(&maxes))).collect();
-                keep_best(&mut ranked, k, |d| d.1);
-                ranked.into_iter().map(|(id, _)| id).collect()
+                let mut ranked: Vec<(Vec<u8>, bool, f32)> = docs.into_iter().map(|(id, doc)| (id, doc.protected, maxsim_score(&doc.maxes))).collect();
+                keep_best(&mut ranked, k, |d| (d.1, d.2));
+                ranked.into_iter().map(|(id, _, _)| id).collect()
             }
         }
     }
 }
 
-/// Merge a wave's documents into `merged`, keeping each query vector's best.
-fn merge(merged: &mut HashMap<Vec<u8>, Vec<f32>>, scan: &SparseScan, docs: &ScannedDocs) {
+/// Merge a wave's documents into `merged`, keeping each query vector's best,
+/// and marking those `protected` names.
+fn merge(merged: &mut HashMap<Vec<u8>, FoundDoc>, scan: &SparseScan, docs: &ScannedDocs, protected: &Protected) {
+    let kept = protected.docs(scan);
     for (&entry, maxes) in docs.entries.iter().zip(docs.per_doc_maxes()) {
         let Some((_, doc_id, _)) = scan.get(entry as usize) else {
             continue;
         };
+        let is_protected = match protected {
+            Protected::All => true,
+            Protected::Nothing => false,
+            Protected::InPostings(_) => kept.contains(doc_id),
+        };
         match merged.get_mut(doc_id) {
-            Some(best) => best.iter_mut().zip(maxes).for_each(|(b, &m)| *b = b.max(m)),
+            Some(best) => {
+                best.maxes.iter_mut().zip(maxes).for_each(|(b, &m)| *b = b.max(m));
+                best.protected |= is_protected;
+            }
             None => {
-                merged.insert(doc_id.to_vec(), maxes.to_vec());
+                merged.insert(
+                    doc_id.to_vec(),
+                    FoundDoc {
+                        maxes: maxes.to_vec(),
+                        protected: is_protected,
+                    },
+                );
             }
         }
     }
 }
 
-/// Keep the `k` items of `items` with the highest `score`, in no order.
-fn keep_best<T>(items: &mut Vec<T>, k: usize, score: impl Fn(&T) -> f32) {
+/// Keep the `k` items of `items` with the highest `key`, in no order: a
+/// protected item (`true`) before any other, then by score.
+fn keep_best<T>(items: &mut Vec<T>, k: usize, key: impl Fn(&T) -> (bool, f32)) {
     if items.len() > k {
-        items.select_nth_unstable_by(k, |a, b| score(b).total_cmp(&score(a)));
+        items.select_nth_unstable_by(k, |a, b| {
+            let (a, b) = (key(a), key(b));
+            b.0.cmp(&a.0).then(b.1.total_cmp(&a.1))
+        });
         items.truncate(k);
     }
 }
@@ -410,7 +509,7 @@ mod tests {
     }
 
     mod searches {
-        use crate::semantic_search::cluster::{Cluster, ClusterIndex, ProbeSettings};
+        use crate::semantic_search::cluster::{Cluster, ClusterIndex, ProbeSettings, WithEntryCounts};
         use crate::semantic_search::index::vector_index::QueryResult;
         use crate::semantic_search::service::{
             SemanticSearchConfig, index_embeddings, search_exact, search_filtered_with_report, search_with_report,
@@ -458,12 +557,28 @@ mod tests {
             r.iter().map(|r| (r.document_id.clone(), r.dot_product)).collect()
         }
 
+        /// Whether `wider`'s results are at least as good as `narrower`'s at
+        /// every rank: Pass 2's score of a document does not depend on how it
+        /// was found, so a Pass-2 pool holding all of another's ranks this way.
+        fn at_least_as_good(wider: &[QueryResult], narrower: &[QueryResult]) -> bool {
+            let sorted = |r: &[QueryResult]| {
+                let mut s: Vec<f32> = r.iter().map(|r| r.dot_product).collect();
+                s.sort_by(|a, b| b.total_cmp(a));
+                s
+            };
+            let (w, n) = (sorted(wider), sorted(narrower));
+            w.len() >= n.len() && w.iter().zip(&n).all(|(w, n)| w >= n)
+        }
+
         /// An adaptive search with too few documents in its nearest posting reads
-        /// on until Pass 1 has its target, and returns exactly what a fixed search
-        /// of the same nearest postings returns: documents met in several waves
-        /// keep their best chunk, and the cut to `first_pass_top_k` is the same.
+        /// on until Pass 1 has its target, exactly as far as before the cut
+        /// changed: it finds what a fixed search of the postings it read finds.
+        /// Its cut keeps every document of the nearest posting, so its results
+        /// are never worse at any rank than a fixed search of that one posting,
+        /// though the later waves' documents outnumber the target and Pass 1's
+        /// coarse score would cut some of the nearest posting's.
         #[tokio::test(flavor = "multi_thread")]
-        async fn an_adaptive_search_equals_a_fixed_search_of_the_postings_it_read() {
+        async fn an_adaptive_search_keeps_every_document_a_fixed_search_would() {
             let dir = tempfile::TempDir::new().unwrap();
             let (db, index) = fixture(dir.path()).await;
             let store = DbVectorStore::new(&db, "docs").await.unwrap();
@@ -473,60 +588,105 @@ mod tests {
                 probe: ProbeSettings::adaptive(1, 16),
                 ..SemanticSearchConfig::default()
             };
-            for seed in [7_000u64, 7_001, 7_002] {
+            let run = |config: SemanticSearchConfig, q: Vec<f32>| {
+                let (store, index) = (&store, &index);
+                async move {
+                    search_with_report(
+                        &config,
+                        "docs",
+                        index,
+                        std::slice::from_ref(&q),
+                        &q,
+                        store,
+                        None::<fn(&[u8]) -> bool>,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            for seed in 7_000u64..7_040 {
                 let q = unit_vec(seed);
-                let out = search_with_report(
-                    &adaptive,
-                    "docs",
-                    &index,
-                    std::slice::from_ref(&q),
-                    &q,
-                    &store,
-                    None::<fn(&[u8]) -> bool>,
-                    None,
-                )
-                .await
-                .unwrap();
+                let out = run(adaptive.clone(), q.clone()).await;
                 let p = out.probe;
                 assert!(p.adaptive && p.waves > 1 && p.complete, "query {seed}: {p:?}");
                 assert!(p.candidates >= 120 && p.postings_read < 16, "query {seed}: {p:?}");
-                let fixed = SemanticSearchConfig {
-                    probe: ProbeSettings::fixed(p.postings_read),
-                    ..adaptive.clone()
-                };
-                let same = search_with_report(
-                    &fixed,
-                    "docs",
-                    &index,
-                    std::slice::from_ref(&q),
-                    &q,
-                    &store,
-                    None::<fn(&[u8]) -> bool>,
-                    None,
-                )
-                .await
-                .unwrap();
-                assert_eq!(same.probe.candidates, p.candidates, "query {seed}");
-                assert_eq!(ids(&out.results), ids(&same.results), "query {seed}");
 
-                // Fixed at one posting, the same search hands Pass 2 a short pool.
-                let one = SemanticSearchConfig {
-                    probe: ProbeSettings::fixed(1),
-                    ..adaptive.clone()
-                };
-                let short = search_with_report(
-                    &one,
-                    "docs",
-                    &index,
-                    std::slice::from_ref(&q),
-                    &q,
-                    &store,
-                    None::<fn(&[u8]) -> bool>,
-                    None,
+                let same_postings = run(
+                    SemanticSearchConfig {
+                        probe: ProbeSettings::fixed(p.postings_read),
+                        ..adaptive.clone()
+                    },
+                    q.clone(),
                 )
-                .await
-                .unwrap();
-                assert!(short.probe.candidates < 120 && !short.probe.complete, "query {seed}: {:?}", short.probe);
+                .await;
+                assert_eq!(same_postings.probe.candidates, p.candidates, "query {seed}");
+
+                let nearest = run(
+                    SemanticSearchConfig {
+                        probe: ProbeSettings::fixed(1),
+                        ..adaptive.clone()
+                    },
+                    q.clone(),
+                )
+                .await;
+                assert!(
+                    nearest.probe.candidates < 120 && !nearest.probe.complete,
+                    "query {seed}: {:?}",
+                    nearest.probe
+                );
+                assert!(
+                    at_least_as_good(&out.results, &nearest.results),
+                    "query {seed}: adaptive {:?} lost to the nearest posting's {:?}",
+                    ids(&out.results),
+                    ids(&nearest.results)
+                );
+            }
+            db.shutdown().await.unwrap();
+        }
+
+        /// Without a predicate and with its postings' sizes known, the first
+        /// wave itself reads past `max_probes` until its entries can hold the
+        /// target. The cut then keeps first the documents with an entry in the
+        /// `max_probes` nearest postings, so the results are again never worse
+        /// than a fixed search's. (The sizes given here understate the real
+        /// ones, so one wave reads several postings and finds more than the
+        /// target.)
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_first_wave_past_max_probes_keeps_the_fixed_probes_documents() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (db, index) = fixture(dir.path()).await;
+            let store = DbVectorStore::new(&db, "docs").await.unwrap();
+            let sized = WithEntryCounts {
+                layout: index,
+                entries: (0..16u32).map(|id| (id, 30)).collect(),
+            };
+            let config = |probe| SemanticSearchConfig {
+                first_pass_sparse_search_top_k: 120,
+                top_k_results: 20,
+                probe,
+                ..SemanticSearchConfig::default()
+            };
+            for seed in 7_000u64..7_040 {
+                let q = unit_vec(seed);
+                let run = |c: SemanticSearchConfig| {
+                    let (q, store, sized) = (q.clone(), &store, &sized);
+                    async move {
+                        search_with_report(&c, "docs", sized, std::slice::from_ref(&q), &q, store, None::<fn(&[u8]) -> bool>, None)
+                            .await
+                            .unwrap()
+                    }
+                };
+                let out = run(config(ProbeSettings::adaptive(1, 16))).await;
+                let p = out.probe;
+                assert!(p.waves == 1 && p.postings_read > 1 && p.candidates > 120, "query {seed}: {p:?}");
+                let nearest = run(config(ProbeSettings::fixed(1))).await;
+                assert!(
+                    at_least_as_good(&out.results, &nearest.results),
+                    "query {seed}: adaptive {:?} lost to the nearest posting's {:?}",
+                    ids(&out.results),
+                    ids(&nearest.results)
+                );
             }
             db.shutdown().await.unwrap();
         }

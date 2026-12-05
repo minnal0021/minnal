@@ -731,7 +731,7 @@ where
         let permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
         let docs = scorer.score(&scan, doc_filter.as_ref());
         waves.record(&postings, scan.len());
-        found = found.add(scan, docs);
+        found = found.add(scan, docs, waves.protected());
         drop(permit);
         match waves.next(found.len()) {
             Some(next) => {

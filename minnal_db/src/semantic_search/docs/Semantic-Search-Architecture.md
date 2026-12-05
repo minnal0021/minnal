@@ -484,7 +484,7 @@ Pass 2 only needs the candidates. It fetches their whole-document codes by docum
 4. **Score the chunks.** Holding a scoring permit (*Concurrency*, below), Pass 1 scores the entries in parallel. It splits the work by entries, not postings, because postings vary in size. For each entry it skips a document the filter rejects (*Predicate filtering*, below), estimates each chunk's dot product with `q` from its code, and keeps the entry's best chunk. Entries are scored where the scan left them, without copying.
 5. **Group by document.** A document's chunks can sit in several of the postings read. Pass 1 sorts the kept entries by document id and gives each document its best score (*ColBERT MaxSim*, below), then releases its permit.
 6. **Read on, if short.** With an adaptive probe, if fewer than `first_pass_top_k` documents were found, Pass 1 reads the next-nearest postings and repeats steps 3 to 5 for them (*Reading on*, below).
-7. **Keep the best.** Pass 1 keeps the best `first_pass_top_k` documents, in no particular order, since Pass 2 reorders them, and drops the scanned data.
+7. **Keep the best.** Pass 1 keeps `first_pass_top_k` documents, in no particular order, since Pass 2 reorders them, and drops the scanned data. Those with an entry in the `max_probes` nearest postings are kept first, then the best of the rest by Pass 1's score: a search that read further keeps every document a fixed probe would have handed to Pass 2, so reading on never makes its results worse by Pass 2's score.
 8. **Rescore the candidates.** Pass 2 fetches every candidate's whole-document code in one batch read. Holding a permit again, it scores each against `q` in parallel and returns the best `top_k`, best first.
 
 ### Reading on (the adaptive probe)

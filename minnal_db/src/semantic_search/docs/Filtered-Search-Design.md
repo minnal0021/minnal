@@ -229,7 +229,24 @@ After each wave the search stops if any of these holds:
   4,096, the largest `max_probes` allowed).
 - **It has read every posting.**
 
-Then Pass 1 keeps the best `T` documents it found and Pass 2 runs as usual.
+Then Pass 1 keeps `T` of the documents it found and Pass 2 runs as usual.
+It keeps first every document a fixed probe would have found, those with an
+entry in the `max_probes` nearest postings, and fills the rest of the `T`
+with the best of the others by Pass 1's score.
+
+That order matters because Pass 1's score is a coarse estimate. Ranked by it
+alone, a document from a later wave can push out one from the nearest
+postings, and a fixed probe, which never cuts when it finds fewer than `T`,
+would have handed that document to Pass 2. A search reads past the nearest
+postings only when they hold fewer than `T` documents, so all of them always
+fit. Pass 2's pool under `adaptive` therefore holds every document of
+`fixed`'s, and since Pass 2 scores a document the same however it was found,
+`adaptive`'s results are at least as good as `fixed`'s at every rank, by
+Pass 2's score.
+
+The order changes only which documents are kept. When the waves stop is
+decided by every document found, as listed above, and Pass 2 never gets more
+than `T`.
 
 The search never needs to stop because it has found every match. A predicate
 reaches the inline search only when it matches more than `T` documents, so
@@ -452,12 +469,13 @@ Three things stand out:
   and 88% of it on FiQA's tenth.
 - **It never loses at @10, and elsewhere loses little.** The largest loss
   is FiQA's 1,440 matches at 256 postings: 0.005 at @20 to @50, on 46
-  queries. A fixed probe there found 515 matches, so Pass 2 ranked all of
-  them; adaptive found 1,146 and Pass 1 cut them to 1,000 by its coarser
-  score, losing one relevant match that Pass 2 would have ranked well. A
-  pool cut by Pass 1 can lose a document that a smaller, uncut pool kept.
-  The only other loss is 0.001 at @40 for FiQA's 5,760 matches at 64
-  postings.
+  queries. A fixed probe there found 515 matches and Pass 2 ranked all of
+  them; adaptive found 1,146, and its Pass 2 pool holds all 515 (the cut
+  keeps them first). Recall@100 is the same for both, so no relevant match
+  was lost: documents from the further postings that Pass 2 scores higher
+  pushed a relevant one down, from the top 20 to below it. A larger pool can
+  do that, whatever the cut. The only other loss is 0.001 at @40 for FiQA's
+  5,760 matches at 64 postings.
 - **A rare predicate makes it read most of the store.** For 1,440 matches,
   2.5% of FiQA, adaptive read about 680 of 981 postings, which took about
   5.2 ms at the median. The exact path scores those 1,440 matches in 1.0 ms
