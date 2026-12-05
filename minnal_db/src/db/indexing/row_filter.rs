@@ -64,6 +64,32 @@ impl RowFilter {
         }
     }
 
+    /// [`contains`](Self::contains) for each of `keys`, into `out` (as long as
+    /// `keys`), taking the row map's read lock once for all of them instead of
+    /// once per key: with every scoring thread checking at once, a lock per
+    /// key made the check no faster on the thread pool than on one thread.
+    /// The lock covers only in-memory probes, one per key, so the caller
+    /// bounds `keys` (the filtered search's Pass 1 passes 1,024: about 20 µs).
+    pub(crate) fn contains_each(&self, keys: &[&[u8]], out: &mut [bool]) {
+        match &self.0 {
+            Matches::Keys(set) => keys.iter().zip(out).for_each(|(k, o)| *o = set.contains(*k)),
+            Matches::Rows {
+                rows,
+                row_id: RowId::Derived(f),
+            } => keys.iter().zip(out).for_each(|(k, o)| *o = rows.contains(f(k))),
+            Matches::Rows {
+                rows,
+                row_id: RowId::Mapped(map),
+            } => {
+                let map = map.read();
+                match map.as_ref() {
+                    Some(m) => keys.iter().zip(out).for_each(|(k, o)| *o = m.get(k).is_some_and(|id| rows.contains(id))),
+                    None => out.fill(false),
+                }
+            }
+        }
+    }
+
     /// Whether the matches are held as keys (test-only, to check both forms are used).
     #[cfg(test)]
     pub(crate) fn holds_keys(&self) -> bool {
@@ -127,7 +153,8 @@ mod tests {
     use tempfile::TempDir;
 
     /// Write `n` documents, every third one active, and check the filter of
-    /// `status = "active"` against every key and one never written.
+    /// `status = "active"` against every key and keys never written, one at a
+    /// time and as a batch.
     fn check(db: &Database, n: u64, key: impl Fn(u64) -> Vec<u8>, keys_expected: bool) {
         let ns = DEFAULT_NAMESPACE_ID;
         for i in 0..n {
@@ -142,6 +169,12 @@ mod tests {
             assert_eq!(filter.contains(&key(i)), i % 3 == 0, "key {i}");
         }
         assert!(!filter.contains(&key(n + 100)), "a key never written matches nothing");
+        let keys: Vec<Vec<u8>> = (0..=n + 100).map(&key).collect();
+        let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let mut each = vec![true; refs.len()];
+        filter.contains_each(&refs, &mut each);
+        let one_by_one: Vec<bool> = refs.iter().map(|k| filter.contains(k)).collect();
+        assert_eq!(each, one_by_one, "a batch is checked as its keys are one by one");
         let mut want: Vec<Vec<u8>> = (0..n).filter(|i| i % 3 == 0).map(&key).collect();
         want.sort();
         assert_eq!(db.matching_keys(ns, filter).unwrap(), want, "matching keys, sorted");

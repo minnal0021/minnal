@@ -4,6 +4,7 @@
 //! This module contains only higher-level logic: quantisation, cluster
 //! probing, and result ranking.  Raw text is forwarded to the service as-is.
 
+mod doc_filter;
 pub(crate) mod embedding_service;
 mod exact;
 pub mod filter_plan;
@@ -11,6 +12,7 @@ mod pass1;
 mod pass2;
 mod probe_waves;
 
+pub use doc_filter::DocFilter;
 pub use exact::search_exact;
 pub use filter_plan::{FilterPath, FilterPlanInput, search_filtered_with_report};
 
@@ -590,7 +592,7 @@ where
 ///
 /// # Predicate filtering
 ///
-/// `doc_filter` is an optional closure `Fn(&[u8]) -> bool` applied in the sparse pass.
+/// `doc_filter` is an optional [`DocFilter`] (any `Fn(&[u8]) -> bool`) applied in the sparse pass.
 /// Documents that fail the filter are excluded from both passes.
 ///
 /// # Top-k override
@@ -611,7 +613,7 @@ pub async fn search<K, F, L>(
 ) -> Result<Vec<QueryResult>, crate::KVError>
 where
     K: VectorKvStore,
-    F: Fn(&[u8]) -> bool + Sync,
+    F: DocFilter,
     L: IvfLayout + ?Sized,
 {
     let outcome = search_with_report(
@@ -655,7 +657,7 @@ pub async fn search_with_report<K, F, L>(
 ) -> Result<SearchOutcome, crate::KVError>
 where
     K: VectorKvStore,
-    F: Fn(&[u8]) -> bool + Sync,
+    F: DocFilter,
     L: IvfLayout + ?Sized,
 {
     search_inner(
@@ -688,7 +690,7 @@ pub(super) async fn search_inner<K, F, L>(
 ) -> Result<SearchOutcome, crate::KVError>
 where
     K: VectorKvStore,
-    F: Fn(&[u8]) -> bool + Sync,
+    F: DocFilter,
     L: IvfLayout + ?Sized,
 {
     if query_sparse_embeddings.is_empty() || query_dense_embedding.is_empty() {

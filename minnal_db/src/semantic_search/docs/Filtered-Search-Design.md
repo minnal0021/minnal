@@ -4,8 +4,9 @@ Status: Parts 1 to 3 are built. A filtered search takes the exact path when
 its predicate matches at most `first_pass_top_k` documents, and above that
 when the planner estimates it cheaper than reading the index; every search,
 filtered or not, reads the index with the adaptive probe unless its store sets
-`probe_strategy` to `fixed`. Parts 4 and 5 are proposals, and the open
-questions are listed under *Decisions*.
+`probe_strategy` to `fixed`. Part 4 is measured: the predicate check is
+batched, and the other per-entry savings are not worth building. Part 5 is a
+proposal, and the open questions are listed under *Decisions*.
 
 A filtered semantic search answers a question like "documents about mortgage
 refinancing whose `region` is `EU`". It has two halves. The **predicate**
@@ -31,7 +32,7 @@ parts:
 3. **The planner** (built): choose between the two from the number of
    matches, and change its mind mid-search if the matches turn out to be
    somewhere else.
-4. **A cheaper check per entry**, if measurement shows it matters.
+4. **A cheaper check per entry** (measured; the batched check is built).
 5. **A per-posting record of matches**, so a search can skip parts of the
    index that hold none, if measurement shows it matters.
 
@@ -704,46 +705,119 @@ planner's gain comes from choosing the exact path at the start: for the
 Not measured yet: latency under concurrent searches, the row-to-key
 conversion the doc store adds to the exact path, and qwen embeddings.
 
-## Part 4. A cheaper inline check (if measurement calls for it)
+## Part 4. A cheaper inline check (measured; the batched check is built)
 
-Part 2 makes an inline search read more when it must. This part would make
-each entry it reads cheaper. The two options are independent, and only the
-sweep can say whether either is worth building.
+Parts 2 and 3 decide how much an inline search reads. This part looks at what
+each entry it reads costs. Three steps make up that cost, per posting:
 
-### 4a. Skip non-matches before their codes are read
+1. **Find the keys.** The store reads the posting's keys from its key index.
+   A key is the posting's id followed by a document's id, and points at the
+   entry's code in the value log.
+2. **Read the codes.** Every entry's code is read from the value log. Codes
+   lying within 512 bytes of each other are read with one disk read.
+3. **Check, then score.** Each entry's document is tested against the
+   predicate. A non-match is skipped; a match has its chunks scored.
 
-An entry's key is its posting's id followed by its document's id. The store
-reads every key of a posting, with a pointer to each entry's code, before it
-reads any code. If the membership check ran at that point, between finding
-the keys and reading the codes, a non-matching entry's code would never be
-read.
+Part 3's fit puts the three together at about 50 ns per entry, so at the
+default 256 postings on FiQA, about 31,600 entries, they make up about
+1.6 ms of a filtered search's 2.5 to 3.3 ms. Part 4 had two ideas for
+shrinking it: skip reading a non-match's code (4a), and make the check itself
+cheaper (4b).
 
-At 1,024 probes on `musics_200k`, reading codes is 4.2 ms of an 18.3 ms
-search. A predicate rejecting 90% of entries would save most of that. Reading
-the keys, about 8 ms, would not change.
+### What the steps cost
 
-There is a catch. The store reads runs of nearby codes with a single disk
-read, bridging gaps of up to 512 bytes. Skipping entries breaks runs into
-smaller reads. A 1-bit code at 768 dimensions is about 100 bytes, so a
-rejected neighbour or two still fits inside a gap, and most runs survive when
-rejection is moderate.
+The frozen eval measures each step on FiQA (`MINNAL_BENCH_INLINE_COST=1`,
+`eval/frozen_eval/inline_cost.rs`; gemma, 1-bit codes, one client, tmpfs).
+For every query it scans the postings a fixed probe reads twice, once for the
+keys alone and once for keys and codes, and the difference is the code reads.
+It then checks the scanned documents against four tests, the way Pass 1
+does:
 
-### 4b. Check documents lazily
+- **free**: a lookup in a list of booleans, the floor;
+- **key set**: a hash set of the matching keys, which is what a predicate
+  matching at most 10,000 documents becomes;
+- **row map**: the field index's bitmap reached through the store's row map,
+  which is what a broader predicate becomes in a store keyed by `str`,
+  `uuid` or `u128`. Each lookup reads the row map under its read lock. (A
+  `u64` store derives the row id from the key, with no lookup.) Predicates
+  keeping 20% and 60% of the documents are built on a namespace of their own
+  over the eval's keys.
 
-A predicate that matches most of the store passes almost every check, but
-each check still costs a row-map lookup under a read lock, for every entry,
-on every scoring thread. The lock is taken once per entry. There are two
-fixes:
+At 256 postings, per query at the median:
 
-1. **Take the read lock once per scoring task**, not once per entry. Nothing
-   else changes.
-2. **Score every entry first, then check documents in score order until `T`
-   have passed.** At 50% selectivity that is about 2,000 checks instead of
-   40,895 (the entries at 256 probes on `musics_200k`). The check still runs
-   before candidates are chosen, so the result is the same. But it moves from
-   "per entry, before scoring" to "per document, before the cut". That keeps
-   the letter of the 2026-11-28 pre-filter constraint but not its intent, so
-   it needs the user's decision.
+| Step | Time |
+|---|--:|
+| Keys alone | 0.85 ms |
+| Keys and codes | 1.48 ms |
+| Codes alone (the difference) | 0.63 ms, about 20 ns per entry |
+
+Per entry, the check costs:
+
+| Test | One thread | Thread pool, a lock per entry | Thread pool, a lock per 1,024 entries |
+|---|--:|--:|--:|
+| free | 1.3 ns | 1.2 ns | 1.8 ns |
+| key set, 10% | 15 ns | 4.3 ns | 2.6 ns |
+| row map, 20% | 29 ns | 28 ns | 2.8 ns |
+| row map, 60% | 18 ns | 28 ns | 2.7 ns |
+
+The row map's check was no faster on the thread pool than on one thread.
+Every scoring thread took the same read lock for every entry, and the
+threads queued on the lock's shared counter. In a whole search at 256
+postings, the 60% row-map predicate added 0.61 ms to a 3.64 ms search, 17%.
+
+### 4b. The check: one lock per batch (built)
+
+Each of Pass 1's scoring tasks now takes its entries 1,024 at a time,
+checks the batch with one call, then scores the entries that passed. The
+row-map filter takes its lock once per call (`RowFilter::contains_each`,
+through the `DocFilter` trait in `service/doc_filter.rs`). The lock still
+covers only in-memory lookups, about 20 µs of them per hold, so a write that
+needs the row map waits no longer than that.
+
+The check now costs 2.7 ns per entry on the pool, about what the key set
+costs. In a whole search at 256 postings the 60% row-map predicate adds
+0.10 ms, against 0.61 ms before; at 64 postings the difference is within
+noise, against 0.30 ms before. The results do not change: a batch checks
+each document as one check did.
+
+The check sits inside the scoring task, not in a pass of its own before
+scoring: such a pass walks the entries a second time, and measured, that
+walk alone cost about 0.2 ms at 256 postings.
+
+Batching is the filter's choice (`DocFilter::batched`), and only the row
+filter batches. Any `Fn(&[u8]) -> bool` is still a `DocFilter`: it takes no
+lock, so it is checked entry by entry as Pass 1 scores, as before.
+
+The second idea for the check was to check lazily: score every entry first,
+then check documents in score order until `first_pass_top_k` have passed.
+At 60% that would be about 1,700 checks instead of 25,600. With the batched
+check, all 31,600 checks of a search at 256 postings cost about 0.09 ms, so
+lazy checks have almost nothing left to save. They would also move the check
+after scoring, which the pre-filter rule (checked per entry, before scoring)
+does not allow. They are not built.
+
+### 4a. The code reads: not built
+
+Skipping a non-match's code would save at most what reading the codes costs:
+0.63 ms of the 3.6 ms search at 256 postings, and only for the entries the
+predicate rejects. Two things cut that further:
+
+- **Rare predicates rarely search inline.** The rejected share is large only
+  for a rare predicate, and Part 3 sends a rare predicate to the exact path
+  when that is cheaper. On FiQA a predicate searched inline matches more than
+  about 4,600 documents, 8% of the store, so the most it rejects is about
+  92%.
+- **Skipping breaks merged reads.** Codes are about 100 bytes, and codes
+  within 512 bytes are read together. At half the entries rejected, a
+  skipped code usually sits inside a merged read, so the bytes read barely
+  change. At 90% rejected, the kept codes lie about 1,000 bytes apart and
+  each becomes a read of its own: thousands of small reads in place of a few
+  large ones.
+
+So 4a would save well under 0.6 ms at its best, with a risk of costing more
+at high rejection. It is not built. A store whose codes are read from disk
+rather than the page cache would change this, and would need measuring on
+its own.
 
 ## Part 5. Knowing where the matches are (if measurement calls for it)
 
@@ -826,7 +900,9 @@ under `semantic_search/service/`:
   stopping rules, for filtered and unfiltered searches alike (`Waves`), and
   the documents the waves found (`Found`).
 - **`pass1.rs`** (built): scoring one wave's entries, which every wave shares.
-- **`filter_plan.rs`** (built): the cost model, the planner (`choose`), the
+- **`doc_filter.rs`** (built): the `DocFilter` trait, the test on documents
+  Pass 1 checks its entries with, a batch at a time.
+- **`filter_plan.rs`** (built): the cost model, the planner (`plan`), the
   test for handing over mid-search (`exact_is_cheaper`, which `Waves` calls
   between waves), and the filtered search that can hand over
   (`search_filtered_with_report`).
@@ -838,11 +914,12 @@ and scores its documents in the scan's own buffers. Only from a second wave on
 are documents merged by id, keeping each one's best chunk.
 
 The doc store's `search_semantic_filtered` runs the plan: it counts the
-matches (the field index's `total`), asks `choose` for the path, and runs the
+matches (the field index's `total`), takes the path (`filter_path`: `exact`
+and `inline` as named, `plan` under `auto`), and runs the
 inline search with the match count, so the waves can hand over. After a
 hand-over it turns the matches into keys and runs the exact path, as it does
 when the plan chose it. `semantic_search` sees only a test on a key and a
-count, never the row map.
+count, never the row map: the row filter is passed as a `DocFilter`.
 
 The three search settings are in each store's `vector_index.search`, with
 defaults in `defaults.rs` and the usual config-file mapping, sample entry and
@@ -913,7 +990,9 @@ request can override all three. The search strategies' types are in
 3. Part 3: the planner, the `filter_strategy` setting and the switch to the
    exact path mid-search, with its cost constants from the frozen eval's
    FiQA sweep. Built.
-4. Part 4a or 4b, if the sweep shows the cost per entry matters.
+4. Part 4: the per-entry costs measured; the batched check built (4b).
+   Skipping code reads (4a) and lazy checks are not built, for the reasons
+   given there.
 5. Part 5, only if the sweep shows inline searches reading many postings that
    hold no match.
 
@@ -934,9 +1013,9 @@ them.
    `max_probes` allowed), or a multiple of `max_probes`?
 3. **Reporting a short pool.** Only `probe.complete: false` in the response
    (built), or also a warning log or header, as `degraded_fields` has?
-4. **Lazy document checks (4b, second fix).** They keep the filter ahead of
-   the candidate cut but move it after scoring. Is that within the pre-filter
-   constraint?
+4. **Lazy document checks.** Settled without building them: with the
+   batched check they would save under 0.1 ms per search, and they would move
+   the check after scoring, which the pre-filter rule does not allow.
 5. **The default probe strategy.** Decided: `adaptive` (free where the
    nearest postings already hold enough, a full pool where they do not).
    `fixed` bounds a search's cost by `max_probes` and is set per store.

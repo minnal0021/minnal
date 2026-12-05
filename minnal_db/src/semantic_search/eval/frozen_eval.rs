@@ -67,6 +67,8 @@ use crate::semantic_search::{IvfLayout, ProbeSettings, select_probes};
 use crate::{AsyncDb, DbConfig};
 
 mod adaptive;
+#[cfg(feature = "doc-store")]
+mod inline_cost;
 
 const NS: &str = "bench";
 /// Documents indexed concurrently (quantisation + upsert).
@@ -1038,6 +1040,20 @@ async fn eval_frozen() {
         };
         let md = sweep.run().await;
         std::fs::write(out_dir.join(format!("{stem}.adaptive.md")), &md).unwrap();
+        eprintln!("\n{md}");
+    }
+    #[cfg(feature = "doc-store")]
+    if env_or("MINNAL_BENCH_INLINE_COST", "0") == "1" {
+        let cost = inline_cost::InlineCost {
+            db: &db,
+            config: &config,
+            ivf: &ivf,
+            store: &store,
+            frozen: &frozen,
+            deleted: &deleted,
+        };
+        let md = cost.run().await;
+        std::fs::write(out_dir.join(format!("{stem}.inline_cost.md")), &md).unwrap();
         eprintln!("\n{md}");
     }
     db.shutdown().await.unwrap();

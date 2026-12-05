@@ -166,7 +166,7 @@ pub async fn search_filtered_with_report<K, F, L>(
 ) -> Result<SearchOutcome, crate::KVError>
 where
     K: VectorKvStore,
-    F: Fn(&[u8]) -> bool + Sync,
+    F: super::DocFilter,
     L: IvfLayout + ?Sized,
 {
     search_inner(

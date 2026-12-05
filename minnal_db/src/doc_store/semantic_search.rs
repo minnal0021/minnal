@@ -229,7 +229,6 @@ impl DocStore {
                 // before it.
                 let _epoch = ns.partition.read_epoch().await;
                 let partition = ns.partition.snapshot();
-                let test = |id: &[u8]| filter.contains(id);
                 let searched = if switch {
                     crate::semantic_search::service::search_filtered_with_report(
                         &ns.config,
@@ -238,7 +237,7 @@ impl DocStore {
                         &query_sparse,
                         &query_dense,
                         &db_store,
-                        test,
+                        &filter,
                         matches,
                         None,
                     )
@@ -251,7 +250,7 @@ impl DocStore {
                         &query_sparse,
                         &query_dense,
                         &db_store,
-                        Some(test),
+                        Some(&filter),
                         None,
                     )
                     .await?

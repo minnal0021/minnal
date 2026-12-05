@@ -9,7 +9,12 @@ use std::collections::HashMap;
 use log::warn;
 use rayon::prelude::*;
 
-use super::{MIN_ONE_BIT_ENTRIES_PER_TASK, SemanticSearchConfig, doc_id_hex};
+use super::{DocFilter, MIN_ONE_BIT_ENTRIES_PER_TASK, SemanticSearchConfig, doc_id_hex};
+
+/// Entries whose documents are checked against a predicate at a time; a test
+/// that takes a lock holds it for one batch of in-memory lookups (about 20 µs
+/// for the row map's).
+const CHECK_BATCH: usize = 1_024;
 use crate::semantic_search::cluster::IvfLayout;
 use crate::semantic_search::index::distance_estimator::Pass1Estimator;
 use crate::semantic_search::index::vector_index::{QuantisationStyle, SparseScan, VectorIndex};
@@ -121,7 +126,7 @@ impl<'a, L: IvfLayout + ?Sized> Pass1Scorer<'a, L> {
     /// one whole-query vector in production), the result holds the best
     /// estimated similarity over `d`'s chunks in the scan, `max_j ⟨q_i, d_j⟩`;
     /// its sparse score is the sum of those maxima ([`maxsim_score`]).
-    pub(super) fn score<F: Fn(&[u8]) -> bool + Sync>(&self, scan: &SparseScan, doc_filter: Option<&F>) -> ScannedDocs {
+    pub(super) fn score<F: DocFilter>(&self, scan: &SparseScan, doc_filter: Option<&F>) -> ScannedDocs {
         let n_query = self.queries.len();
         // Rayon splits the *entries* (by position in the scan), not the clusters: IVF
         // clusters are heavily skewed (one cluster can hold a third of a corpus), and
@@ -138,27 +143,31 @@ impl<'a, L: IvfLayout + ?Sized> Pass1Scorer<'a, L> {
         let mut entry_maxes = vec![f32::NEG_INFINITY; n_entries * n_query];
         let mut kept = vec![false; n_entries];
         let mut doc_orders = vec![DocOrder::default(); n_entries];
-        entry_maxes
-            .par_chunks_mut(n_query.max(1))
-            .zip(kept.par_iter_mut())
-            .zip(doc_orders.par_iter_mut())
-            .enumerate()
-            .with_min_len(MIN_ONE_BIT_ENTRIES_PER_TASK / self.pass1_bits)
-            .for_each_init(Vec::<u64>::new, |words_buf, (i, ((row, kept), doc_order))| {
-                let Some((cluster_id, doc_id, raw_bytes)) = scan.get(i) else {
-                    return;
-                };
-                if doc_filter.is_some_and(|f| !f(doc_id)) {
-                    return;
-                }
-                let entry = Pass1Entry {
-                    cluster_id,
-                    doc_id,
-                    raw_bytes,
-                };
-                *kept = self.score_entry(&entry, words_buf, row);
-                *doc_order = DocOrder::new(doc_id, i);
-            });
+        if let Some(filter) = doc_filter.filter(|f| f.batched()) {
+            self.score_in_checked_batches(scan, filter, &mut entry_maxes, &mut kept, &mut doc_orders);
+        } else {
+            entry_maxes
+                .par_chunks_mut(n_query.max(1))
+                .zip(kept.par_iter_mut())
+                .zip(doc_orders.par_iter_mut())
+                .enumerate()
+                .with_min_len(MIN_ONE_BIT_ENTRIES_PER_TASK / self.pass1_bits)
+                .for_each_init(Vec::<u64>::new, |words_buf, (i, ((row, kept), doc_order))| {
+                    let Some((cluster_id, doc_id, raw_bytes)) = scan.get(i) else {
+                        return;
+                    };
+                    if doc_filter.is_some_and(|f| !f.contains(doc_id)) {
+                        return;
+                    }
+                    let entry = Pass1Entry {
+                        cluster_id,
+                        doc_id,
+                        raw_bytes,
+                    };
+                    *kept = self.score_entry(&entry, words_buf, row);
+                    *doc_order = DocOrder::new(doc_id, i);
+                });
+        }
 
         // Group entries by document (a document's chunks can sit in several probed
         // clusters) by sorting the kept entries' `DocOrder`s, then fold each group's
@@ -195,6 +204,55 @@ impl<'a, L: IvfLayout + ?Sized> Pass1Scorer<'a, L> {
             docs.entries.push(group[0].entry);
         }
         docs
+    }
+
+    /// [`score`](Self::score)'s scoring with a batched `filter`: each task
+    /// takes `CHECK_BATCH` entries at a time, checks them with one
+    /// [`contains_each`](DocFilter::contains_each) (for the row map, one hold of
+    /// its lock), then scores those that pass. The check sits in the scoring
+    /// task, just before the scoring, so it adds no pass over the entries.
+    fn score_in_checked_batches<F: DocFilter>(
+        &self,
+        scan: &SparseScan,
+        filter: &F,
+        entry_maxes: &mut [f32],
+        kept: &mut [bool],
+        doc_orders: &mut [DocOrder],
+    ) {
+        let n_query = self.queries.len().max(1);
+        let batches_per_task = (MIN_ONE_BIT_ENTRIES_PER_TASK / self.pass1_bits).div_ceil(CHECK_BATCH);
+        entry_maxes
+            .par_chunks_mut(n_query * CHECK_BATCH)
+            .zip(kept.par_chunks_mut(CHECK_BATCH))
+            .zip(doc_orders.par_chunks_mut(CHECK_BATCH))
+            .enumerate()
+            .with_min_len(batches_per_task)
+            .for_each_init(
+                || (Vec::<u64>::new(), Vec::<&[u8]>::new(), Vec::<bool>::new()),
+                |(words_buf, ids, passes), (batch, ((rows, kept), doc_orders))| {
+                    let start = batch * CHECK_BATCH;
+                    ids.clear();
+                    ids.extend((start..start + kept.len()).map(|i| scan.get(i).map_or(&[][..], |(_, doc_id, _)| doc_id)));
+                    passes.clear();
+                    passes.resize(kept.len(), false);
+                    filter.contains_each(ids, passes);
+                    for (j, row) in rows.chunks_mut(n_query).enumerate() {
+                        if !passes[j] {
+                            continue;
+                        }
+                        let Some((cluster_id, doc_id, raw_bytes)) = scan.get(start + j) else {
+                            continue;
+                        };
+                        let entry = Pass1Entry {
+                            cluster_id,
+                            doc_id,
+                            raw_bytes,
+                        };
+                        kept[j] = self.score_entry(&entry, words_buf, row);
+                        doc_orders[j] = DocOrder::new(doc_id, start + j);
+                    }
+                },
+            );
     }
 
     /// How many centres' estimators were built.
