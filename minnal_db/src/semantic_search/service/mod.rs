@@ -5,20 +5,20 @@
 //! probing, and result ranking.  Raw text is forwarded to the service as-is.
 
 pub(crate) mod embedding_service;
+mod pass2;
+
+use pass2::{DenseScorer, TopK};
 
 pub use crate::semantic_search::index::vector_index::QuantisationStyle;
 
 use crate::semantic_search::chunking;
 
-use log::{debug, error, info, warn};
-
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use log::{debug, info, warn};
 
 use rayon::prelude::*;
 
-use crate::semantic_search::cluster::{IvfLayout, ProbeSettings, ZERO_CENTRE, select_probes};
-use crate::semantic_search::index::distance_estimator::{MultiBitQuanDotProductEstimator, Pass1Estimator};
+use crate::semantic_search::cluster::{IvfLayout, ProbeSettings, select_probes};
+use crate::semantic_search::index::distance_estimator::Pass1Estimator;
 use crate::semantic_search::index::vector_index::{QueryResult, VectorIndex, VectorKvStore};
 use crate::semantic_search::quantisation::rabitq;
 use std::collections::HashMap;
@@ -59,9 +59,6 @@ const MAX_CONCURRENT_SCORING: usize = 4;
 /// over the pool.
 const MIN_ONE_BIT_ENTRIES_PER_TASK: usize = 4_096;
 
-/// Fewest Pass-2 candidates one rayon task scores (about a microsecond each), for
-/// the reason given at [`MIN_ONE_BIT_ENTRIES_PER_TASK`].
-const MIN_CANDIDATES_PER_TASK: usize = 64;
 static SCORING_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_SCORING);
 
 pub use embedding_service::{EmbeddingError, EmbeddingTarget};
@@ -298,79 +295,6 @@ pub async fn embed_query(config: &SemanticSearchConfig, text: &str) -> Result<Qu
     })
 }
 
-/// Run a two-pass approximate nearest-neighbour search against the quantised embedding store.
-///
-/// # Algorithm
-///
-/// **Pass 1 — sparse (SingleBit), ColBERT MaxSim over document chunks:**
-/// 1. For each query vector `q_i` in `query_sparse_embeddings`, take its
-///    `max_probes` nearest clusters (Euclidean distance; `config.probe`,
-///    [`ProbeSettings`]).
-/// 2. Scan all SingleBit (document-chunk) entries in the union of those clusters in parallel.
-/// 3. For each document `d` and each query vector `q_i`, estimate `max_j ⟨q_i, d_j⟩`
-///    over all chunks `d_j` of `d` found in the probed clusters.
-/// 4. Aggregate via ColBERT MaxSim: `S(q, d) = Σ_i max_j ⟨q_i, d_j⟩`.
-///    Document chunks whose clusters are not probed contribute 0 to their query vector's term.
-/// 5. Retain the top `first_pass_sparse_search_top_k` candidates.
-///
-/// In production the query is **not chunked**: [`embed_query`] passes a single
-/// vector (the whole-query embedding), so Pass 1 probes one vector's clusters
-/// and `S(q, d) = max_j ⟨q, d_j⟩`, the best-matching document chunk.
-/// The multi-vector form is kept general.
-///
-/// **Pass 2 — dense (MultiBit):**
-/// 1. Batch-fetch the dense entry for every sparse candidate by `doc_id` in a single
-///    operation ([`VectorKvStore::get_dense_entries_batch`]).
-/// 2. Score each candidate in parallel with [`MultiBitQuanDotProductEstimator`] against
-///    the single whole-query embedding `query_dense_embedding` (symmetric with the
-///    document's whole-text dense vector). Each [`VectorIndex`] carries its own
-///    `cluster_id`, so the centroid is looked up directly with no separate meta read.
-/// 3. Sort descending by score and return the top `top_k` entries.
-///
-/// # Query inputs
-///
-/// - `query_sparse_embeddings` — the Pass-1 query vectors (in production, one:
-///   the whole-query embedding, see [`embed_query`]).
-/// - `query_dense_embedding` — a single whole-query embedding, used in Pass 2.
-///
-/// Returns an empty result if either is empty. Both must have the layout's
-/// dimension, or the estimators' query·centre dot product panics. Callers get
-/// that for free: the namespace's partition and its query embeddings share its
-/// fixed `embedding_dim` (the embedding service and the query cache both
-/// reject any other length).
-///
-/// # Predicate filtering
-///
-/// `doc_filter` is an optional closure `Fn(&[u8]) -> bool` applied in the sparse pass.
-/// Documents that fail the filter are excluded from both passes.
-///
-/// # Top-k override
-///
-/// `top_k` overrides `config.top_k_results` for this call only.
-// Heap entry for top-k tracking; min-heap ordered by dot_product ascending.
-struct HeapEntry {
-    dot_product: f32,
-    error_bound: f32,
-    document_id: Vec<u8>,
-}
-
-impl PartialEq for HeapEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.dot_product.total_cmp(&other.dot_product).is_eq()
-    }
-}
-impl Eq for HeapEntry {}
-impl PartialOrd for HeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for HeapEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.dot_product.total_cmp(&other.dot_product)
-    }
-}
-
 /// Aggregate a document's per-query-token MaxSim maxima into its sparse score:
 /// `S(q, d) = Σ_i max_j ⟨q_i, d_j⟩` (true ColBERT MaxSim).
 ///
@@ -525,71 +449,6 @@ fn score_pass1_entry<'e>(
         scored_any = true;
     }
     scored_any
-}
-
-/// Score one document's Pass-2 (whole-document) entry against the query:
-/// `(⟨q, d⟩ estimate, error bound)`, or `None` for an entry that is corrupt,
-/// not exactly one code, of the wrong style, or not encoded against the zero
-/// centre (each logged, the corrupt ones counted). [`search`] and
-/// [`pass1_probe_trace`] both score through this.
-fn score_pass2_entry(
-    namespace: &str,
-    doc_id: &[u8],
-    raw_bytes: &[u8],
-    expected_dense_style: &QuantisationStyle,
-    estimator: &MultiBitQuanDotProductEstimator,
-    rotated_dense: &[f32],
-    words_buf: &mut Vec<u64>,
-) -> Option<(f32, f32)> {
-    let list = match VectorIndex::access_list(raw_bytes) {
-        Ok(list) => list,
-        Err(e) => {
-            // Corrupt dense entry: skip it, but log it so index corruption is
-            // not mistaken for a candidate simply scoring poorly in pass 2.
-            crate::metrics::vector_corruption::record_dense_corrupt_skipped(namespace);
-            warn!(
-                "skipping corrupt dense vector entry: doc_id={} ({} bytes): {e}",
-                doc_id_hex(doc_id),
-                raw_bytes.len(),
-            );
-            return None;
-        }
-    };
-    // The dense namespace stores exactly one MultiBit entry per document
-    // (embed_document emits a single whole-doc dense vector; upsert only
-    // writes a dense value when at least one MultiBit entry is present). A
-    // count other than 1 means a write-path bug, a duplicate, or corruption —
-    // skip rather than silently scoring an arbitrary `first()` and letting a
-    // stale entry shadow the correct one.
-    if list.len() != 1 {
-        warn!(
-            "skipping dense vector entry with {} entries (expected exactly 1): doc_id={}",
-            list.len(),
-            doc_id_hex(doc_id),
-        );
-        return None;
-    }
-    let vi = &list[0];
-    let style = vi.style();
-    if style != *expected_dense_style {
-        warn!(
-            "skipping dense vector entry with wrong quantisation style: doc_id={} expected {expected_dense_style:?}, found {style:?}",
-            doc_id_hex(doc_id),
-        );
-        return None;
-    }
-    if vi.centre_id() != ZERO_CENTRE {
-        crate::metrics::vector_corruption::record_dense_corrupt_skipped(namespace);
-        error!(
-            "skipping dense vector entry not encoded against the zero centre: doc_id={} centre_id={}",
-            doc_id_hex(doc_id),
-            vi.centre_id(),
-        );
-        return None;
-    }
-    vi.copy_packed_into(words_buf);
-    let dot_product = estimator.estimate_from_parts(rotated_dense, words_buf, vi.addition_factor(), vi.scaling_factor());
-    Some((dot_product, vi.error_bound()))
 }
 
 /// A document and its Pass-1 score within one posting.
@@ -778,19 +637,13 @@ where
     let dense_raw = kv_store.get_dense_entries_batch(&reported).await?;
     let pass2: HashMap<Vec<u8>, f32> = {
         let _permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
-        let bits = config.number_of_bits_for_dense_quantisation;
-        let expected_dense_style = QuantisationStyle::MultiBit { number_of_bits: bits };
-        let rotated_dense = &rotated[0];
-        let scaled_query_sum = MultiBitQuanDotProductEstimator::scaled_query_sum(rotated_dense, bits);
-        let origin = vec![0.0f32; query.len()];
-        let estimator = MultiBitQuanDotProductEstimator::with_scaled_query_sum(ZERO_CENTRE, query, &origin, scaled_query_sum);
+        let scorer = DenseScorer::new(namespace, config.number_of_bits_for_dense_quantisation, query, rotated[0].clone());
         let mut words_buf = Vec::new();
         reported
             .iter()
             .zip(&dense_raw)
             .filter_map(|(doc_id, raw)| {
-                let raw = raw.as_ref()?;
-                let (dot, _) = score_pass2_entry(namespace, doc_id, raw, &expected_dense_style, &estimator, rotated_dense, &mut words_buf)?;
+                let (dot, _) = scorer.score(doc_id, raw.as_ref()?, &mut words_buf)?;
                 Some((doc_id.clone(), dot))
             })
             .collect()
@@ -831,6 +684,55 @@ where
         .collect())
 }
 
+/// Run a two-pass approximate nearest-neighbour search against the quantised embedding store.
+///
+/// # Algorithm
+///
+/// **Pass 1 — sparse (SingleBit), ColBERT MaxSim over document chunks:**
+/// 1. For each query vector `q_i` in `query_sparse_embeddings`, take its
+///    `max_probes` nearest clusters (Euclidean distance; `config.probe`,
+///    [`ProbeSettings`]).
+/// 2. Scan all SingleBit (document-chunk) entries in the union of those clusters in parallel.
+/// 3. For each document `d` and each query vector `q_i`, estimate `max_j ⟨q_i, d_j⟩`
+///    over all chunks `d_j` of `d` found in the probed clusters.
+/// 4. Aggregate via ColBERT MaxSim: `S(q, d) = Σ_i max_j ⟨q_i, d_j⟩`.
+///    Document chunks whose clusters are not probed contribute 0 to their query vector's term.
+/// 5. Retain the top `first_pass_sparse_search_top_k` candidates.
+///
+/// In production the query is **not chunked**: [`embed_query`] passes a single
+/// vector (the whole-query embedding), so Pass 1 probes one vector's clusters
+/// and `S(q, d) = max_j ⟨q, d_j⟩`, the best-matching document chunk.
+/// The multi-vector form is kept general.
+///
+/// **Pass 2 — dense (MultiBit):**
+/// 1. Batch-fetch the dense entry for every sparse candidate by `doc_id` in a single
+///    operation ([`VectorKvStore::get_dense_entries_batch`]).
+/// 2. Score each candidate in parallel with [`MultiBitQuanDotProductEstimator`] against
+///    the single whole-query embedding `query_dense_embedding` (symmetric with the
+///    document's whole-text dense vector). Each [`VectorIndex`] carries its own
+///    `cluster_id`, so the centroid is looked up directly with no separate meta read.
+/// 3. Sort descending by score and return the top `top_k` entries.
+///
+/// # Query inputs
+///
+/// - `query_sparse_embeddings` — the Pass-1 query vectors (in production, one:
+///   the whole-query embedding, see [`embed_query`]).
+/// - `query_dense_embedding` — a single whole-query embedding, used in Pass 2.
+///
+/// Returns an empty result if either is empty. Both must have the layout's
+/// dimension, or the estimators' query·centre dot product panics. Callers get
+/// that for free: the namespace's partition and its query embeddings share its
+/// fixed `embedding_dim` (the embedding service and the query cache both
+/// reject any other length).
+///
+/// # Predicate filtering
+///
+/// `doc_filter` is an optional closure `Fn(&[u8]) -> bool` applied in the sparse pass.
+/// Documents that fail the filter are excluded from both passes.
+///
+/// # Top-k override
+///
+/// `top_k` overrides `config.top_k_results` for this call only.
 #[allow(clippy::too_many_arguments)]
 pub async fn search<K, F, L>(
     config: &SemanticSearchConfig,
@@ -1025,75 +927,19 @@ where
 
     debug!("ANN search: dense pass over {} candidates", dense_doc_ids.len());
 
-    // scaled_query_sum is constant for the whole-query dense embedding + bit-width
-    // across all clusters, so compute it once.
-    let scaled_query_sum = MultiBitQuanDotProductEstimator::scaled_query_sum(&rotated_dense, config.number_of_bits_for_dense_quantisation);
-
-    // The dense namespace must hold MultiBit entries at exactly the configured
-    // bit-width — the estimator and scaled_query_sum are built for that width, so a
-    // SingleBit or wrong-width entry would be scored over an incompatible layout.
-    let expected_dense_style = QuantisationStyle::MultiBit {
-        number_of_bits: config.number_of_bits_for_dense_quantisation,
-    };
-
-    // Whole-document codes are encoded against the zero centre
-    // (`Dynamic-RaBitQ-Index-Design.md` → M2c), so `⟨q, c⟩ = 0` and one estimator
-    // serves every candidate. A code encoded against anything else is a write-path
-    // bug or corruption: skipped, counted and logged, never silently scored against
-    // the wrong centre.
-    //
-    // Entries are read zero-copy from their rkyv archive (packed words copied into a
-    // per-worker buffer via `map_init`); doc_ids are moved (not cloned) into the
-    // heap entries.
     let _pass2_permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
-    let origin = vec![0.0f32; query_dense_embedding.len()];
-    let estimator = MultiBitQuanDotProductEstimator::with_scaled_query_sum(ZERO_CENTRE, query_dense_embedding, &origin, scaled_query_sum);
-    let scored: Vec<HeapEntry> = dense_doc_ids
-        .into_par_iter()
-        .zip(dense_raw.into_par_iter())
-        .with_min_len(MIN_CANDIDATES_PER_TASK)
-        .map_init(Vec::<u64>::new, |words_buf, (doc_id, opt_bytes)| {
-            let raw_bytes = opt_bytes?;
-            let (dot_product, error_bound) = score_pass2_entry(
-                namespace,
-                &doc_id,
-                &raw_bytes,
-                &expected_dense_style,
-                &estimator,
-                &rotated_dense,
-                words_buf,
-            )?;
-            Some(HeapEntry {
-                dot_product,
-                error_bound,
-                document_id: doc_id,
-            })
-        })
-        .flatten()
-        .collect();
+    let scorer = DenseScorer::new(
+        namespace,
+        config.number_of_bits_for_dense_quantisation,
+        query_dense_embedding,
+        rotated_dense,
+    );
+    let mut top = TopK::new(top_k_limit);
+    top.extend(scorer.score_all(dense_doc_ids, dense_raw));
 
-    // Build top-k from dense scored results.
-    let mut heap: BinaryHeap<Reverse<HeapEntry>> = BinaryHeap::with_capacity(top_k_limit + 1);
-    for entry in scored {
-        if heap.len() < top_k_limit {
-            heap.push(Reverse(entry));
-        } else if heap.peek().is_some_and(|Reverse(min)| entry.dot_product > min.dot_product) {
-            heap.pop();
-            heap.push(Reverse(entry));
-        }
-    }
+    debug!("ANN search: returning top {} results", top.len());
 
-    debug!("ANN search: returning top {} results", heap.len());
-
-    Ok(heap
-        .into_sorted_vec()
-        .into_iter()
-        .map(|Reverse(e)| QueryResult {
-            document_id: e.document_id,
-            dot_product: e.dot_product,
-            error_bound: e.error_bound,
-        })
-        .collect())
+    Ok(top.into_results())
 }
 
 /// Fixed payload sent to both embedding endpoints at startup to validate the
@@ -1180,6 +1026,8 @@ pub async fn check_embedding_service(config: &SemanticSearchConfig) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::semantic_search::cluster::ZERO_CENTRE;
+    use crate::semantic_search::index::distance_estimator::MultiBitQuanDotProductEstimator;
     use crate::semantic_search::index::vector_index::{ClusterEntries, SparseScan};
 
     /// Sixteen 768-d unit centroids for the fixture embeddings: eight leaning
