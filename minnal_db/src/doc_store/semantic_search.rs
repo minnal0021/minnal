@@ -3,13 +3,14 @@
 //! the system-wide query-embedding cache they read through.
 
 use super::*;
-use crate::semantic_search::service::ProbeReport;
+use crate::semantic_search::service::{FilterPath, FilterPlanInput, ProbeReport, filter_plan};
+use crate::vector_index::search_strategy::FilterStrategy;
 
 /// How a semantic search answered, for its response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SearchReport {
     /// How far the search read the index; `None` when it read no posting (the
-    /// exact path).
+    /// exact path chosen at the start).
     pub probe: Option<ProbeReport>,
     /// With a predicate: the path taken and how many documents matched.
     pub filter: Option<FilterReport>,
@@ -18,9 +19,9 @@ pub struct SearchReport {
 /// How a filtered search applied its predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterReport {
-    /// Every match scored (`true`), or the predicate checked on each chunk the
-    /// indexed search scanned (`false`).
-    pub exact: bool,
+    /// Every match scored, the predicate checked on each chunk the indexed
+    /// search scanned, or the second abandoned for the first part-way.
+    pub path: FilterPath,
     /// Documents the predicate matched.
     pub matches: usize,
 }
@@ -138,13 +139,17 @@ impl DocStore {
     /// This is a two-phase operation:
     /// 1. Execute `predicate` against the index layer to obtain its matching
     ///    documents (same semantics as [`query`]).
-    /// 2. If they number at most `first_pass_top_k`, score every one of them
-    ///    by its whole-document code (the exact path): Pass 1 would have
-    ///    nothing to choose between, and an indexed search would miss the
+    /// 2. Choose how to apply it (the store's `filter_strategy`, under `auto`
+    ///    by estimated cost: [`filter_plan::plan`]). The **exact** path
+    ///    scores every match by its whole-document code; it is always taken
+    ///    for at most `first_pass_top_k` matches, where Pass 1 would have
+    ///    nothing to choose between and an indexed search would miss the
     ///    matches outside the postings it reads.
-    /// 3. Otherwise run the ANN search, skipping any candidate the predicate
-    ///    does not match before it is scored, so only documents that pass both
-    ///    the semantic ranking *and* the predicate are returned.
+    /// 3. The **inline** path runs the ANN search, skipping any candidate the
+    ///    predicate does not match before it is scored, so only documents that
+    ///    pass both the semantic ranking *and* the predicate are returned.
+    ///    Under `auto`, an adaptive search that finds the matches sparser than
+    ///    estimated stops reading and takes the exact path instead.
     ///
     /// Returns the same errors as [`search_semantic`], and propagates any index
     /// query errors from `predicate`.
@@ -189,67 +194,128 @@ impl DocStore {
             let (filter, outcome) = self.db.query_filter(schema_ns_id, predicate.to_owned()).await?;
             let degraded_fields = self.degraded_field_names(schema_ns_id, &outcome);
 
-            // Phase 2, exact path: few enough matches that Pass 1 would keep them
-            // all, so every match is scored by Pass 2's estimator instead, with no
-            // posting read (`Filtered-Search-Design.md` → Part 1). Whole-document
-            // codes do not depend on the partition, so no routing epoch is taken.
+            // Phase 2: the path, from the match count and the partition's size
+            // (`Filtered-Search-Design.md` → Part 3).
             let matches = outcome.total;
-            if matches <= ns.config.first_pass_sparse_search_top_k {
-                let report = SearchReport {
-                    probe: None,
-                    filter: Some(FilterReport { exact: true, matches }),
-                };
-                let keys = self.db.matching_keys(schema_ns_id, filter).await?;
-                if keys.is_empty() {
-                    return Ok(Page::from_vec(Vec::new(), pagination)
-                        .with_degraded_fields(degraded_fields)
-                        .with_search_report(report));
-                }
-                let (query_dense, _) = ns.query_embeddings(&self.db, query_text).await?;
-                let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
-                    .await
-                    .map_err(|e| DocStoreError::EmbeddingFailed(e.to_string()))?;
+            let path = {
                 let partition = ns.partition.snapshot();
-                let all =
-                    crate::semantic_search::service::search_exact(&ns.config, namespace, &*partition, &query_dense, &db_store, keys, None).await?;
-                return Ok(Page::from_vec(all, pagination)
-                    .with_degraded_fields(degraded_fields)
-                    .with_search_report(report));
-            }
-
-            // Phase 2, inline: the ANN search, testing each scanned chunk's
-            // document against the filter before scoring it, so the predicate
-            // filters candidates ahead of top-k selection (a pre-filter).
-            let (query_dense, query_sparse) = ns.query_embeddings(&self.db, query_text).await?;
-
+                filter_path(
+                    ns.search.filter_strategy,
+                    &FilterPlanInput {
+                        matches,
+                        target: ns.config.first_pass_sparse_search_top_k,
+                        total_entries: partition.total_entries(),
+                        postings: partition.postings(),
+                        max_probes: ns.config.probe.per_query(),
+                        adaptive: ns.config.probe.ceiling.is_some(),
+                    },
+                )
+            };
             let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
                 .await
                 .map_err(|e| DocStoreError::EmbeddingFailed(e.to_string()))?;
 
-            // Search under the routing epoch: a split cannot delete a posting's old
-            // keys while this search may still be scanning by the routing before it.
-            let _epoch = ns.partition.read_epoch().await;
-            let partition = ns.partition.snapshot();
-            let searched = crate::semantic_search::service::search_with_report(
-                &ns.config,
-                namespace,
-                &*partition,
-                &query_sparse,
-                &query_dense,
-                &db_store,
-                Some(move |id: &[u8]| filter.contains(id)),
-                None,
-            )
-            .await?;
+            // Inline: the ANN search, testing each scanned chunk's document
+            // against the filter before scoring it, so the predicate filters
+            // candidates ahead of top-k selection (a pre-filter). Under `auto`
+            // an adaptive search hands over to the exact path when the matches
+            // turn out sparser near the query than estimated.
+            let mut probe = None;
+            let (query_dense, filter) = if path == FilterPath::Inline {
+                let (query_dense, query_sparse) = ns.query_embeddings(&self.db, query_text).await?;
+                let switch = ns.search.filter_strategy == FilterStrategy::Auto;
+                // Search under the routing epoch: a split cannot delete a posting's
+                // old keys while this search may still be scanning by the routing
+                // before it.
+                let _epoch = ns.partition.read_epoch().await;
+                let partition = ns.partition.snapshot();
+                let test = |id: &[u8]| filter.contains(id);
+                let searched = if switch {
+                    crate::semantic_search::service::search_filtered_with_report(
+                        &ns.config,
+                        namespace,
+                        &*partition,
+                        &query_sparse,
+                        &query_dense,
+                        &db_store,
+                        test,
+                        matches,
+                        None,
+                    )
+                    .await?
+                } else {
+                    crate::semantic_search::service::search_with_report(
+                        &ns.config,
+                        namespace,
+                        &*partition,
+                        &query_sparse,
+                        &query_dense,
+                        &db_store,
+                        Some(test),
+                        None,
+                    )
+                    .await?
+                };
+                if !searched.switched_to_exact {
+                    return Ok(Page::from_vec(searched.results, pagination)
+                        .with_degraded_fields(degraded_fields)
+                        .with_search_report(SearchReport {
+                            probe: Some(searched.probe),
+                            filter: Some(FilterReport {
+                                path: FilterPath::Inline,
+                                matches,
+                            }),
+                        }));
+                }
+                probe = Some(searched.probe);
+                (Some(query_dense), filter)
+            } else {
+                (None, filter)
+            };
 
-            Ok(Page::from_vec(searched.results, pagination)
+            // Exact: every match scored by Pass 2's estimator, with no posting
+            // read (`Filtered-Search-Design.md` → Part 1). Whole-document codes
+            // do not depend on the partition, so no routing epoch is taken.
+            let report = SearchReport {
+                probe,
+                filter: Some(FilterReport {
+                    path: if probe.is_some() {
+                        FilterPath::InlineThenExact
+                    } else {
+                        FilterPath::Exact
+                    },
+                    matches,
+                }),
+            };
+            let keys = self.db.matching_keys(schema_ns_id, filter).await?;
+            if keys.is_empty() {
+                return Ok(Page::from_vec(Vec::new(), pagination)
+                    .with_degraded_fields(degraded_fields)
+                    .with_search_report(report));
+            }
+            let query_dense = match query_dense {
+                Some(q) => q,
+                None => ns.query_embeddings(&self.db, query_text).await?.0,
+            };
+            let partition = ns.partition.snapshot();
+            let all = crate::semantic_search::service::search_exact(&ns.config, namespace, &*partition, &query_dense, &db_store, keys, None).await?;
+            Ok(Page::from_vec(all, pagination)
                 .with_degraded_fields(degraded_fields)
-                .with_search_report(SearchReport {
-                    probe: Some(searched.probe),
-                    filter: Some(FilterReport { exact: false, matches }),
-                }))
+                .with_search_report(report))
         })
         .await
+    }
+}
+
+/// The path a filtered search starts on under `strategy`: at most
+/// `first_pass_top_k` matches always take the exact path; above that `exact`
+/// and `inline` are taken as named, and `auto` follows the cost model.
+fn filter_path(strategy: FilterStrategy, input: &FilterPlanInput) -> FilterPath {
+    match strategy {
+        _ if input.matches <= input.target => FilterPath::Exact,
+        FilterStrategy::Exact => FilterPath::Exact,
+        FilterStrategy::Inline => FilterPath::Inline,
+        FilterStrategy::Auto => filter_plan::plan(input),
     }
 }
 
@@ -297,5 +363,25 @@ mod tests {
         );
 
         store.shutdown().await.unwrap();
+    }
+
+    /// At most `first_pass_top_k` matches always take the exact path, whatever
+    /// the strategy; above it, `exact` and `inline` are taken as named.
+    #[test]
+    fn few_matches_are_always_scored_and_forced_strategies_are_obeyed() {
+        let input = |matches| FilterPlanInput {
+            matches,
+            target: 1_000,
+            total_entries: 100_000,
+            postings: 1_000,
+            max_probes: 256,
+            adaptive: true,
+        };
+        for s in [FilterStrategy::Auto, FilterStrategy::Exact, FilterStrategy::Inline] {
+            assert_eq!(filter_path(s, &input(1_000)), FilterPath::Exact);
+        }
+        assert_eq!(filter_path(FilterStrategy::Exact, &input(50_000)), FilterPath::Exact);
+        assert_eq!(filter_path(FilterStrategy::Inline, &input(1_001)), FilterPath::Inline);
+        assert_eq!(filter_path(FilterStrategy::Auto, &input(50_000)), filter_plan::plan(&input(50_000)));
     }
 }

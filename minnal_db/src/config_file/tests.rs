@@ -111,6 +111,7 @@ first_pass_top_k = 500
 top_k = 50
 probe_strategy = "fixed"
 probe_ceiling = 512
+filter_strategy = "exact"
 "#;
 
 /// The destructuring below names every field, with no `..`: a field added to
@@ -217,7 +218,7 @@ fn every_key_reaches_the_metrics_config() {
 #[cfg(all(feature = "doc-store", feature = "semantic-search"))]
 #[test]
 fn every_key_reaches_the_semantic_search_config() {
-    use crate::vector_index::vector_settings::{IndexDefaults, MaintenanceSettings, ProbeStrategy, Ratio, SearchSettings};
+    use crate::vector_index::vector_settings::{FilterStrategy, IndexDefaults, MaintenanceSettings, ProbeStrategy, Ratio, SearchSettings};
 
     let file = parse(EVERY_KEY);
     let crate::semantic_search::workers::vec_index::VectorIndexConfig {
@@ -249,6 +250,7 @@ fn every_key_reaches_the_semantic_search_config() {
                 top_k: 50,
                 probe_strategy: ProbeStrategy::Fixed,
                 probe_ceiling: 512,
+                filter_strategy: FilterStrategy::Exact,
             },
             maintenance: MaintenanceSettings {
                 target_posting_size: 256,

@@ -52,6 +52,11 @@ pub(super) struct Waves<'a, L: IvfLayout + ?Sized> {
     read: HashSet<u32>,
     entries_read: u64,
     waves: usize,
+    /// With a predicate matching this many documents: stop reading once
+    /// scoring them all would cost less than reading on (`filter_plan`).
+    exact_switch: Option<usize>,
+    /// Whether the waves stopped for that reason.
+    switched: bool,
 }
 
 impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
@@ -67,7 +72,22 @@ impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
             read: HashSet::new(),
             entries_read: 0,
             waves: 0,
+            exact_switch: None,
+            switched: false,
         }
+    }
+
+    /// Stop reading, and report [`switched`](Self::switched), once scoring all
+    /// `matches` documents of the search's predicate would cost less than
+    /// reading on for the rest of the target at the rate found so far.
+    pub(super) fn with_exact_switch(mut self, matches: Option<usize>) -> Self {
+        self.exact_switch = matches;
+        self
+    }
+
+    /// Whether the waves stopped because the exact path became the cheaper.
+    pub(super) fn switched(&self) -> bool {
+        self.switched
     }
 
     /// The first wave: each query vector's `max_probes` nearest postings.
@@ -109,7 +129,8 @@ impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
 
     /// The next wave, given `found` documents so far; `None` when the search
     /// should stop: the probe is fixed, the target is met, the ceiling is
-    /// reached, or every posting has been read.
+    /// reached, every posting has been read, or (with an exact switch) the
+    /// exact path has become the cheaper.
     ///
     /// The wave is the larger of two sizes, taken in distance order: the
     /// postings whose entries reach the estimate of what is still needed, from
@@ -121,6 +142,12 @@ impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
         let ceiling = self.probe.ceiling?;
         let read = self.read.len();
         if found >= self.target || read >= ceiling {
+            return None;
+        }
+        if let Some(matches) = self.exact_switch
+            && super::filter_plan::exact_is_cheaper(matches, self.target, found, self.entries_read)
+        {
+            self.switched = true;
             return None;
         }
         let need_entries = if found == 0 {
@@ -385,7 +412,9 @@ mod tests {
     mod searches {
         use crate::semantic_search::cluster::{Cluster, ClusterIndex, ProbeSettings};
         use crate::semantic_search::index::vector_index::QueryResult;
-        use crate::semantic_search::service::{SemanticSearchConfig, index_embeddings, search_exact, search_with_report};
+        use crate::semantic_search::service::{
+            SemanticSearchConfig, index_embeddings, search_exact, search_filtered_with_report, search_with_report,
+        };
         use crate::semantic_search::vector_kv::{DbVectorStore, create_vector_namespaces, upsert_vectors};
 
         const DIM: usize = 768;
@@ -543,6 +572,52 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(ids(&all.results), ids(&exact), "query {seed}");
+            }
+            db.shutdown().await.unwrap();
+        }
+
+        /// A filtered search given its match count stops reading for the exact
+        /// path when that is the cheaper: at once when its first wave finds no
+        /// match, never when the matches are so many that scoring them all
+        /// costs more than any read, and then it equals the search without the
+        /// count.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_filtered_search_hands_over_to_the_exact_path_when_that_is_cheaper() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (db, index) = fixture(dir.path()).await;
+            let store = DbVectorStore::new(&db, "docs").await.unwrap();
+            let config = SemanticSearchConfig {
+                first_pass_sparse_search_top_k: 20,
+                top_k_results: 10,
+                probe: ProbeSettings::adaptive(1, 16),
+                ..SemanticSearchConfig::default()
+            };
+            let tenth: Vec<Vec<u8>> = (0..DOCS).step_by(10).map(|d| d.to_be_bytes().to_vec()).collect();
+            let is_tenth = |id: &[u8]| tenth.iter().any(|m| m == id);
+            for seed in [7_000u64, 7_001, 7_002] {
+                let q = unit_vec(seed);
+                let qs = std::slice::from_ref(&q);
+
+                let nowhere = |id: &[u8]| id == b"absent";
+                let out = search_filtered_with_report(&config, "docs", &index, qs, &q, &store, nowhere, 2_000, None)
+                    .await
+                    .unwrap();
+                assert!(out.switched_to_exact && out.results.is_empty(), "query {seed}: {:?}", out.probe);
+                assert_eq!(
+                    (out.probe.waves, out.probe.postings_read, out.probe.candidates),
+                    (1, 1, 0),
+                    "query {seed}"
+                );
+
+                let many = search_filtered_with_report(&config, "docs", &index, qs, &q, &store, is_tenth, usize::MAX / 2, None)
+                    .await
+                    .unwrap();
+                let plain = search_with_report(&config, "docs", &index, qs, &q, &store, Some(is_tenth), None)
+                    .await
+                    .unwrap();
+                assert!(!many.switched_to_exact, "query {seed}");
+                assert_eq!(many.probe, plain.probe, "query {seed}");
+                assert_eq!(ids(&many.results), ids(&plain.results), "query {seed}");
             }
             db.shutdown().await.unwrap();
         }

@@ -34,7 +34,7 @@
 use crate::defaults;
 use serde::{Deserialize, Serialize};
 
-pub use super::search_strategy::ProbeStrategy;
+pub use super::search_strategy::{FilterStrategy, ProbeStrategy};
 
 /// A vector-index setting that was rejected. The document store reports these
 /// as the matching [`SchemaError`](crate::doc_store::error::SchemaError) variants.
@@ -196,6 +196,9 @@ pub struct SearchSpec {
     /// The most postings an adaptive search reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_ceiling: Option<u32>,
+    /// How a search with a predicate applies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_strategy: Option<FilterStrategy>,
 }
 
 /// How a namespace's partition is maintained: the split and merge limits, the
@@ -407,6 +410,8 @@ pub struct SearchSettings {
     pub probe_strategy: ProbeStrategy,
     /// The most postings an adaptive search reads; at least `max_probes`.
     pub probe_ceiling: u32,
+    /// How a search with a predicate applies it.
+    pub filter_strategy: FilterStrategy,
 }
 
 impl Default for SearchSettings {
@@ -418,6 +423,7 @@ impl Default for SearchSettings {
             top_k: defaults::semantic_search::search_defaults::TOP_K,
             probe_strategy: ProbeStrategy::default(),
             probe_ceiling: defaults::semantic_search::search_defaults::PROBE_CEILING,
+            filter_strategy: FilterStrategy::default(),
         }
     }
 }
@@ -564,6 +570,7 @@ impl SearchSpec {
             top_k: self.top_k.unwrap_or(base.top_k),
             probe_strategy: self.probe_strategy.unwrap_or(base.probe_strategy),
             probe_ceiling: self.probe_ceiling.unwrap_or(base.probe_ceiling.max(max_probes)),
+            filter_strategy: self.filter_strategy.unwrap_or(base.filter_strategy),
         };
         s.validate()?;
         Ok(s)
@@ -623,6 +630,7 @@ impl VectorIndexSpec {
                 top_k: search.top_k.unwrap_or(d.top_k.min(first_pass_top_k)),
                 probe_strategy: search.probe_strategy.unwrap_or(d.probe_strategy),
                 probe_ceiling: search.probe_ceiling.unwrap_or(d.probe_ceiling.max(max_probes)),
+                filter_strategy: search.filter_strategy.unwrap_or(d.filter_strategy),
             },
             maintenance: self.maintenance.unwrap_or_default().apply(defaults.maintenance)?,
         };
@@ -716,6 +724,7 @@ impl VectorIndexSettings {
                 top_k: Some(self.search.top_k),
                 probe_strategy: Some(self.search.probe_strategy),
                 probe_ceiling: Some(self.search.probe_ceiling),
+                filter_strategy: Some(self.search.filter_strategy),
             }),
             maintenance: Some(MaintenanceSpec {
                 target_posting_size: Some(self.maintenance.target_posting_size),
@@ -852,6 +861,7 @@ mod tests {
                 top_k: 100,
                 probe_strategy: ProbeStrategy::Adaptive,
                 probe_ceiling: 4096,
+                filter_strategy: FilterStrategy::Auto,
             }
         );
     }
@@ -1059,6 +1069,12 @@ mod tests {
         assert_eq!((d.probe_strategy, d.probe_ceiling), (ProbeStrategy::Adaptive, 4096));
         assert_eq!(search(r#"{"probe_strategy":"fixed"}"#).unwrap().probe_strategy, ProbeStrategy::Fixed);
         assert!(serde_json::from_str::<VectorIndexSpec>(r#"{"search":{"probe_strategy":"wide"}}"#).is_err());
+        assert_eq!(d.filter_strategy, FilterStrategy::Auto);
+        assert_eq!(search(r#"{"filter_strategy":"exact"}"#).unwrap().filter_strategy, FilterStrategy::Exact);
+        assert!(serde_json::from_str::<VectorIndexSpec>(r#"{"search":{"filter_strategy":"post"}}"#).is_err());
+        for s in [FilterStrategy::Auto, FilterStrategy::Exact, FilterStrategy::Inline] {
+            assert_eq!(FilterStrategy::from_name(s.name()), Some(s));
+        }
         for s in [ProbeStrategy::Fixed, ProbeStrategy::Adaptive] {
             assert_eq!(ProbeStrategy::from_name(s.name()), Some(s));
         }

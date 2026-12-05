@@ -221,7 +221,7 @@ A third namespace, `{ns}_sparse_vector_meta`, records which postings hold each d
 
 The attribute-predicate filter is applied **only in Pass 1**. Pass 2 operates on the already-filtered candidate list.
 
-A predicate that matches at most `first_pass_top_k` documents skips the postings altogether: every match's MultiBit entry is fetched by `doc_id` and scored as in Pass 2, so a selective predicate gets its true best matches wherever their chunks are filed.
+A predicate that matches at most `first_pass_top_k` documents skips the postings altogether: every match's MultiBit entry is fetched by `doc_id` and scored as in Pass 2, so a selective predicate gets its true best matches wherever their chunks are filed. Above that, the store's `filter_strategy` decides. Under the default, `auto`, the search estimates what each way would cost from the number of matches and the size of the index and takes the cheaper. An index search that finds the matches much sparser near the query than estimated stops and scores every match instead.
 
 #### RaBitQ Quantisation
 

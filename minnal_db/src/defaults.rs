@@ -279,6 +279,13 @@ pub mod semantic_search {
         /// `probe_ceiling`: the most postings an adaptive search reads (the
         /// largest `max_probes` allowed).
         pub const PROBE_CEILING: u32 = 4096;
+        /// `filter_strategy`: how a search with a predicate applies it.
+        /// `"auto"` scores every match when that is estimated cheaper than
+        /// reading the index for them, and switches to it mid-search when the
+        /// index holds the matches more sparsely than estimated; `"exact"`
+        /// always scores every match; `"inline"` always reads the index
+        /// (unless the matches number at most `first_pass_top_k`).
+        pub const FILTER_STRATEGY: &str = "auto";
     }
 }
 

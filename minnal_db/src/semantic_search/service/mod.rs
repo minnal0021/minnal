@@ -6,11 +6,13 @@
 
 pub(crate) mod embedding_service;
 mod exact;
+pub mod filter_plan;
 mod pass1;
 mod pass2;
 mod probe_waves;
 
 pub use exact::search_exact;
+pub use filter_plan::{FilterPath, FilterPlanInput, search_filtered_with_report};
 
 use pass1::{Pass1Entry, Pass1Scorer};
 use pass2::{DenseScorer, TopK};
@@ -633,6 +635,10 @@ pub struct SearchOutcome {
     pub results: Vec<QueryResult>,
     /// Postings and waves read, and whether Pass 1 found enough documents.
     pub probe: ProbeReport,
+    /// The search stopped reading because scoring every match of its
+    /// predicate had become the cheaper ([`search_filtered_with_report`]);
+    /// `results` is then empty.
+    pub switched_to_exact: bool,
 }
 
 /// [`search`], also reporting how far it read the index ([`ProbeReport`]).
@@ -645,6 +651,39 @@ pub async fn search_with_report<K, F, L>(
     query_dense_embedding: &[f32],
     kv_store: &K,
     doc_filter: Option<F>,
+    top_k: Option<usize>,
+) -> Result<SearchOutcome, crate::KVError>
+where
+    K: VectorKvStore,
+    F: Fn(&[u8]) -> bool + Sync,
+    L: IvfLayout + ?Sized,
+{
+    search_inner(
+        config,
+        namespace,
+        layout,
+        query_sparse_embeddings,
+        query_dense_embedding,
+        kv_store,
+        doc_filter.map(|f| (f, None)),
+        top_k,
+    )
+    .await
+}
+
+/// The search behind [`search_with_report`] and
+/// [`search_filtered_with_report`]: `doc_filter` is the predicate's test and,
+/// for the second, its match count, at which an adaptive search hands over to
+/// the exact path when that becomes the cheaper.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn search_inner<K, F, L>(
+    config: &SemanticSearchConfig,
+    namespace: &str,
+    layout: &L,
+    query_sparse_embeddings: &[Vec<f32>],
+    query_dense_embedding: &[f32],
+    kv_store: &K,
+    doc_filter: Option<(F, Option<usize>)>,
     top_k: Option<usize>,
 ) -> Result<SearchOutcome, crate::KVError>
 where
@@ -672,7 +711,11 @@ where
     // predicate, an adaptive probe adds clusters until their entries can hold
     // the target of documents (`Waves::first`).
     let target = config.first_pass_sparse_search_top_k;
-    let mut waves = Waves::new(layout, query_sparse_embeddings, config.probe, target);
+    let (doc_filter, exact_switch) = match doc_filter {
+        Some((test, matches)) => (Some(test), matches),
+        None => (None, None),
+    };
+    let mut waves = Waves::new(layout, query_sparse_embeddings, config.probe, target).with_exact_switch(exact_switch);
     let mut postings = waves.first(doc_filter.is_none());
     debug!("ANN search: probing {} cluster(s) (sparse pass)", postings.len());
 
@@ -703,6 +746,18 @@ where
     test_hooks::note_estimator_centres(namespace, scorer.built());
 
     let probe = waves.report(found.len());
+    if waves.switched() {
+        debug!(
+            "ANN search: {} matches found in {} entries; scoring every match instead",
+            found.len(),
+            probe.entries_read
+        );
+        return Ok(SearchOutcome {
+            results: vec![],
+            probe,
+            switched_to_exact: true,
+        });
+    }
     // Keep the best first_pass_sparse_search_top_k candidates; the scanned
     // entries are freed with `found` (a few large buffers, not two per entry).
     let dense_doc_ids = found.into_best(target);
@@ -710,7 +765,11 @@ where
     debug!("ANN search: {} sparse candidates after pass 1", dense_doc_ids.len());
 
     if dense_doc_ids.is_empty() {
-        return Ok(SearchOutcome { results: vec![], probe });
+        return Ok(SearchOutcome {
+            results: vec![],
+            probe,
+            switched_to_exact: false,
+        });
     }
 
     // ── Pass 2: dense multi-bit re-ranking ───────────────────────────────────
@@ -735,6 +794,7 @@ where
     Ok(SearchOutcome {
         results: top.into_results(),
         probe,
+        switched_to_exact: false,
     })
 }
 

@@ -23,7 +23,8 @@
 //! Both also take optional `top_k`, `min_probes`, `max_probes`,
 //! `first_pass_top_k`, `probe_strategy` (`"adaptive"` or `"fixed"`),
 //! `probe_ceiling`, `page_no` and `page_size` (`limit` is accepted as a
-//! query-parameter alias for `page_size`).
+//! query-parameter alias for `page_size`). The filtered endpoint also takes
+//! `filter_strategy` (`"auto"`, `"exact"` or `"inline"`).
 //!
 //! # Response
 //!
@@ -62,9 +63,12 @@
 //! The filtered endpoint also adds `degraded_fields`, the predicate's fields
 //! whose index is known to be missing updates (empty when the result is
 //! complete), and `filter`, how the predicate was applied:
-//! `{ "strategy": "exact", "matches": 12 }` when every match was scored (at
-//! most `first_pass_top_k` matches; `probe` is then `null`), `"inline"` when
-//! the predicate was checked on each chunk the indexed search read.
+//! `{ "strategy": "exact", "matches": 12 }` when every match was scored
+//! (always for at most `first_pass_top_k` matches; `probe` is then `null`),
+//! `"inline"` when the predicate was checked on each chunk the indexed search
+//! read, and `"inline_then_exact"` when an indexed search found the matches
+//! too sparse near the query and scored every match instead (`probe` then
+//! shows what it read first).
 //!
 //! `document` is the stored document. Candidates whose document has been deleted
 //! since indexing are dropped, so it is never `null`. `id` is rendered according
@@ -88,7 +92,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use minnal_db::doc_store::schema::vector_settings::{ProbeStrategy, SearchSpec};
+use minnal_db::doc_store::schema::vector_settings::{FilterStrategy, ProbeStrategy, SearchSpec};
 use minnal_db::{DocId, DocStoreError, Pagination};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -105,6 +109,7 @@ pub(crate) fn search_overrides(top_k: Option<Limit>, probe: ProbeOverrides, firs
         top_k: top_k.map(|l| l.get() as u32),
         probe_strategy: probe.probe_strategy,
         probe_ceiling: probe.probe_ceiling,
+        filter_strategy: None,
     }
 }
 
@@ -216,6 +221,10 @@ pub struct SemanticSearchFilteredRequest {
     /// `max_probes`, at most 4096), for this request only. When `None`, the
     /// namespace's `search.probe_ceiling` is used.
     pub probe_ceiling: Option<u32>,
+    /// Override how the predicate is applied (`"auto"`, `"exact"` or
+    /// `"inline"`), for this request only. When `None`, the namespace's
+    /// `search.filter_strategy` is used.
+    pub filter_strategy: Option<FilterStrategy>,
     #[serde(default)]
     pub page_size: Limit,
     #[serde(default = "default_page_no")]
@@ -302,7 +311,10 @@ pub async fn query_filtered(
             &ns,
             &req.query,
             &req.predicate,
-            &search_overrides(req.top_k, req.probe(), req.first_pass_top_k),
+            &SearchSpec {
+                filter_strategy: req.filter_strategy,
+                ..search_overrides(req.top_k, req.probe(), req.first_pass_top_k)
+            },
             pagination,
         )
         .await
@@ -328,7 +340,7 @@ pub async fn query_filtered(
             "degraded_fields": degraded_fields,
             "probe": probe_json(report.probe),
             "filter": report.filter.map(|f| serde_json::json!({
-                "strategy": if f.exact { "exact" } else { "inline" },
+                "strategy": f.path.name(),
                 "matches": f.matches,
             })),
         })),
@@ -336,7 +348,7 @@ pub async fn query_filtered(
 }
 
 /// A search's `probe` object: how far it read the index (`null` when it read
-/// no posting, as the exact path does not).
+/// no posting, as the exact path chosen at the start does not).
 pub(crate) fn probe_json(probe: Option<minnal_db::doc_store::ProbeReport>) -> serde_json::Value {
     match probe {
         None => serde_json::Value::Null,

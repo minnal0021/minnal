@@ -548,6 +548,7 @@ curl -X POST http://localhost:8080/stores \
 | `quantisation.pass1_bits` | 1 (allowed: 1, 2, 4 bits per dimension of the chunk codes) | no |
 | `search.max_probes`, `min_probes`, `first_pass_top_k`, `top_k` | 256, 1, 1000, 100 | yes, with `update_vector_search` |
 | `search.probe_strategy`, `probe_ceiling` | `adaptive`, 4096 | yes, with `update_vector_search` |
+| `search.filter_strategy` | `auto` | yes, with `update_vector_search` |
 | `maintenance.*` | see the architecture doc | yes, with `update_vector_search` |
 
 Wider chunk codes make the first search pass rank its candidates better and
@@ -700,7 +701,9 @@ curl -X PATCH http://localhost:8080/stores/users/schema \
 nearest this many), `min_probes` (a floor for requests that lower `max_probes`),
 `first_pass_top_k`, `top_k`, `probe_strategy` (`adaptive`: read on past
 `max_probes` until the first pass has `first_pass_top_k` documents; `fixed`:
-stop there) and `probe_ceiling` (the most postings an adaptive search reads);
+stop there), `probe_ceiling` (the most postings an adaptive search reads) and
+`filter_strategy` (how a filtered search applies its predicate: `auto`,
+`exact` or `inline`, below);
 `maintenance` accepts `target_posting_size`, `reassign_range`, `merge_ratio`,
 `skip_uncertain_moves`, `split_samples`, `split_init_trials`, `split_max_iters`
 and `split_lambda_factor`. What each one does, its default and its allowed range
@@ -1048,6 +1051,7 @@ eligible. The predicate uses the same [syntax](#predicate-syntax) as
 | `first_pass_top_k` | integer | no | Candidates the first pass hands to the second, `top_k` to 10,000 (default: the store's) |
 | `probe_strategy` | string | no | `"adaptive"` reads on past `max_probes` until the first pass has `first_pass_top_k` documents; `"fixed"` stops at `max_probes` (default: the store's, `adaptive` unless set) |
 | `probe_ceiling` | integer | no | The most postings an adaptive search reads, `max_probes` to 4,096 (default: the store's) |
+| `filter_strategy` | string | no | `"auto"` chooses by estimated cost, `"exact"` scores every match, `"inline"` searches the index (default: the store's, `auto` unless set) |
 | `page_size` | integer | no | Page size (default: 20). `limit` query param is an alias. |
 | `page_no` | integer | no | 1-based page number (default: 1) |
 
@@ -1060,21 +1064,32 @@ curl -X POST http://localhost:8080/stores/profiles/semantic-search/filtered \
   }'
 ```
 
-When the predicate matches at most the store's `first_pass_top_k` documents
-(default 1,000), every match is scored directly by its whole-document
-embedding, rather than only those in the postings nearest the query, so the
-results are the best matches there are. A broader predicate is applied to the
-candidates as the index is searched.
+A filtered search applies its predicate in one of two ways. The **exact**
+path scores every matching document directly by its whole-document
+embedding, so the results are the best matches there are, whatever postings
+they are filed in. The **inline** path searches the index and checks the
+predicate on each candidate it finds; an adaptive search counts only matching
+documents, so it reads on until it has `first_pass_top_k` matches, however
+far from the query they are filed.
 
-Searching the index, an adaptive search counts only the documents the
-predicate matches, so it reads on until it has `first_pass_top_k` matches,
-however far from the query they are filed.
+When the predicate matches at most the store's `first_pass_top_k` documents
+(default 1,000), the exact path is always taken. Above that, `filter_strategy`
+decides. Under `auto` (the default) the store estimates what each path would
+cost from the number of matches and the size of the index, and takes the
+cheaper. If an inline search then finds the matches much sparser near the
+query than estimated, it stops reading and scores every match instead.
+`exact` and `inline` take that path whatever it costs.
 
 The response has the same shape as the unfiltered endpoint, plus
 `degraded_fields` as in [`POST /stores/{ns}/query`](#post-storesnsquery), and
-`filter`: `{"strategy": "exact", "matches": 12}` when every match was scored
-(`probe` is then `null`, since no posting was read), or `"inline"` when the
-predicate was checked against each document the index search found.
+`filter`, how the predicate was applied, for example
+`{"strategy": "exact", "matches": 12}`:
+
+| `strategy` | Meaning | `probe` |
+|---|---|---|
+| `exact` | every match was scored | `null`: no posting was read |
+| `inline` | the predicate was checked on each document the index search found | what the search read |
+| `inline_then_exact` | the index search found the matches too sparse and every match was scored instead | what the search read before it handed over |
 
 ---
 

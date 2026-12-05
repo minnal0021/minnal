@@ -24,11 +24,9 @@ use crate::semantic_search::index::vector_index::{QueryResult, VectorKvStore};
 /// Matches whose dense entries are read, and then scored, at a time: it bounds
 /// a search's memory to about this many codes (about 800 bytes each at 768
 /// dimensions, so about 1.6 MB), and lets the scoring permit go between
-/// batches. Three in tests, so a test search spans several batches.
-#[cfg(not(test))]
+/// batches. Each batch is one blocking read, so a smaller batch costs about
+/// 75 µs more per batch, not less.
 const EXACT_BATCH: usize = 2_048;
-#[cfg(test)]
-const EXACT_BATCH: usize = 3;
 
 /// Score every document of `doc_ids` against the whole-query embedding
 /// `query_dense_embedding` and return the best `top_k` (`config.top_k_results`
@@ -51,6 +49,26 @@ where
     K: VectorKvStore,
     L: IvfLayout + ?Sized,
 {
+    search_exact_in_batches(config, namespace, layout, query_dense_embedding, kv_store, doc_ids, top_k, EXACT_BATCH).await
+}
+
+/// [`search_exact`] reading `batch` matches at a time; tests pass a small
+/// batch so a search spans several.
+#[allow(clippy::too_many_arguments)]
+async fn search_exact_in_batches<K, L>(
+    config: &SemanticSearchConfig,
+    namespace: &str,
+    layout: &L,
+    query_dense_embedding: &[f32],
+    kv_store: &K,
+    doc_ids: Vec<Vec<u8>>,
+    top_k: Option<usize>,
+    batch: usize,
+) -> Result<Vec<QueryResult>, crate::KVError>
+where
+    K: VectorKvStore,
+    L: IvfLayout + ?Sized,
+{
     if query_dense_embedding.is_empty() || doc_ids.is_empty() {
         return Ok(vec![]);
     }
@@ -64,10 +82,10 @@ where
     let mut top = TopK::new(top_k.unwrap_or(config.top_k_results));
     let mut doc_ids = doc_ids.into_iter().peekable();
     while doc_ids.peek().is_some() {
-        let batch: Vec<Vec<u8>> = doc_ids.by_ref().take(EXACT_BATCH).collect();
-        let raw = kv_store.get_dense_entries_batch(&batch).await?;
+        let ids: Vec<Vec<u8>> = doc_ids.by_ref().take(batch).collect();
+        let raw = kv_store.get_dense_entries_batch(&ids).await?;
         let _permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
-        top.extend(scorer.score_all(batch, raw));
+        top.extend(scorer.score_all(ids, raw));
     }
     Ok(top.into_results())
 }
@@ -95,6 +113,10 @@ mod tests {
         v.iter_mut().for_each(|x| *x /= n);
         v
     }
+
+    /// Matches read at a time in these tests, so a search spans several
+    /// batches.
+    const BATCH: usize = 3;
 
     /// A store of 300 random documents, one chunk each, filed in 16 postings,
     /// with every tenth document "matching". Returns the database, the
@@ -133,7 +155,9 @@ mod tests {
         let is_match = |id: &[u8]| matches.iter().any(|m| m == id);
         for seed in [7_000u64, 7_001, 7_002] {
             let q = unit_vec(seed);
-            let exact = search_exact(&config, "docs", &index, &q, &store, matches.clone(), None).await.unwrap();
+            let exact = search_exact_in_batches(&config, "docs", &index, &q, &store, matches.clone(), None, BATCH)
+                .await
+                .unwrap();
             assert_eq!(exact.len(), 10, "30 matches fill a top 10");
             assert!(exact.windows(2).all(|w| w[0].dot_product >= w[1].dot_product), "best first");
 
@@ -172,7 +196,9 @@ mod tests {
 
         let mut with_missing = matches.clone();
         with_missing.push(b"never-embedded".to_vec());
-        let all = search_exact(&config, "docs", &index, &q, &store, with_missing, Some(100)).await.unwrap();
+        let all = search_exact_in_batches(&config, "docs", &index, &q, &store, with_missing, Some(100), BATCH)
+            .await
+            .unwrap();
         assert_eq!(all.len(), matches.len(), "every embedded match, and nothing else");
         assert!(all.iter().all(|r| matches.contains(&r.document_id)));
 

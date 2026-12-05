@@ -3,8 +3,9 @@
 
 use super::support::*;
 use super::*;
-use crate::doc_store::schema::vector_settings::ProbeStrategy;
+use crate::doc_store::schema::vector_settings::{FilterStrategy, ProbeStrategy};
 use crate::semantic_search::chunk_document;
+use crate::semantic_search::service::FilterPath;
 use crate::semantic_search::service::MAX_TRACE_TOP_K;
 
 /// A probe trace covers the window it is asked for, at absolute ranks: by
@@ -524,11 +525,20 @@ async fn a_selective_predicate_finds_every_match_whatever_postings_are_read() {
     assert!(exact.results.windows(2).all(|w| w[0].dot_product >= w[1].dot_product), "best first");
     let report = exact.search.unwrap();
     assert_eq!(report.probe, None, "the exact path reads no posting");
-    assert_eq!(report.filter, Some(crate::doc_store::FilterReport { exact: true, matches: 5 }));
+    assert_eq!(
+        report.filter,
+        Some(crate::doc_store::FilterReport {
+            path: FilterPath::Exact,
+            matches: 5
+        })
+    );
 
+    // Five matches against a target of four: `auto` would score all five, so
+    // the inline path is asked for by name.
     let inline = SearchSpec {
         first_pass_top_k: Some(4),
         top_k: Some(4),
+        filter_strategy: Some(FilterStrategy::Inline),
         ..one_posting
     };
     let page = store
@@ -538,9 +548,30 @@ async fn a_selective_predicate_finds_every_match_whatever_postings_are_read() {
     assert_eq!(page.results.len(), 4, "an adaptive probe reads on until it has four matches");
     assert!(ids(&page).iter().all(|id| matches.contains(id)), "the inline path returns only matches");
     let report = page.search.unwrap();
-    assert_eq!(report.filter, Some(crate::doc_store::FilterReport { exact: false, matches: 5 }));
+    assert_eq!(
+        report.filter,
+        Some(crate::doc_store::FilterReport {
+            path: FilterPath::Inline,
+            matches: 5
+        })
+    );
     let probe = report.probe.unwrap();
     assert!(probe.adaptive && probe.complete && probe.candidates >= 4, "{probe:?}");
+
+    // `exact` by name scores every match although they outnumber the target:
+    // the best four of the exact ranking.
+    let forced = SearchSpec {
+        filter_strategy: Some(FilterStrategy::Exact),
+        ..inline
+    };
+    let page = store
+        .search_semantic_filtered("g", "Doc one", "tag = 'a'", &forced, Pagination::new(1, 100))
+        .await
+        .unwrap();
+    let best: Vec<Vec<u8>> = exact.results.iter().take(4).map(|r| r.document_id.clone()).collect();
+    assert_eq!(page.results.iter().map(|r| r.document_id.clone()).collect::<Vec<_>>(), best);
+    let report = page.search.unwrap();
+    assert_eq!((report.probe, report.filter.map(|f| f.path)), (None, Some(FilterPath::Exact)));
 
     let fixed = SearchSpec {
         probe_strategy: Some(ProbeStrategy::Fixed),

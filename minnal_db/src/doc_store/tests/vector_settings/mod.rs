@@ -72,7 +72,7 @@ async fn create_writes_every_default_into_the_saved_schema() {
         "chunking": {"window_size": 4, "sliding_size": 2},
         "quantisation": {"pass1_bits": 1, "pass2_bits": 8, "rotation_seed": "0x6d696e6e616c0001", "pass2_centre": "zero"},
         "search": {"min_probes": 1, "max_probes": 256, "first_pass_top_k": 1000, "top_k": 100,
-                   "probe_strategy": "adaptive", "probe_ceiling": 4096},
+                   "probe_strategy": "adaptive", "probe_ceiling": 4096, "filter_strategy": "auto"},
         "maintenance": {"target_posting_size": 128, "reassign_range": 64, "merge_ratio": 10.0 / 118.0,
                         "skip_uncertain_moves": false, "split_samples": 1000, "split_init_trials": 3,
                         "split_max_iters": 100, "split_lambda_factor": 100.0}
@@ -207,7 +207,8 @@ async fn update_vector_search_changes_only_search_settings() {
                 "first_pass_top_k": 1000,
                 "top_k": 10,
                 "probe_strategy": "adaptive",
-                "probe_ceiling": 4096
+                "probe_ceiling": 4096,
+                "filter_strategy": "auto"
             }),
             "{ns}"
         );

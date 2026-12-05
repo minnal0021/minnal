@@ -1,9 +1,10 @@
 # Filtered semantic search: exact scoring, a planner, and an adaptive probe
 
-Status: Parts 1 and 2 are built. A filtered search takes the exact path when
-its predicate matches at most `first_pass_top_k` documents, and every search,
+Status: Parts 1 to 3 are built. A filtered search takes the exact path when
+its predicate matches at most `first_pass_top_k` documents, and above that
+when the planner estimates it cheaper than reading the index; every search,
 filtered or not, reads the index with the adaptive probe unless its store sets
-`probe_strategy` to `fixed`. Parts 3 to 5 are proposals, and their open
+`probe_strategy` to `fixed`. Parts 4 and 5 are proposals, and the open
 questions are listed under *Decisions*.
 
 A filtered semantic search answers a question like "documents about mortgage
@@ -27,8 +28,9 @@ parts:
    enough matching documents have been found, instead of stopping at a fixed
    amount. The same mechanism also helps unfiltered searches that come up
    short.
-3. **The planner**: choose between the two from the number of matches, and
-   change its mind mid-search if the matches turn out to be somewhere else.
+3. **The planner** (built): choose between the two from the number of
+   matches, and change its mind mid-search if the matches turn out to be
+   somewhere else.
 4. **A cheaper check per entry**, if measurement shows it matters.
 5. **A per-posting record of matches**, so a search can skip parts of the
    index that hold none, if measurement shows it matters.
@@ -364,12 +366,13 @@ search read and whether it found enough:
 | `candidates` | documents Pass 1 found; with a predicate, matching ones |
 | `complete` | `false` when the search stopped short of `T` candidates while unread postings could hold more |
 
-The exact path reads no posting, so its `probe` is `null`. A filtered
-search's response also has a `filter` object:
+The exact path reads no posting, so its `probe` is `null` when the search
+takes it from the start; after a hand-over, `probe` shows what the inline
+search read first. A filtered search's response also has a `filter` object:
 
 | Field | Meaning |
 |---|---|
-| `strategy` | `exact` or `inline` (Part 3 would add `inline_then_exact`) |
+| `strategy` | `exact`, `inline`, or `inline_then_exact` when an inline search handed over to the exact path (Part 3) |
 | `matches` | `\|M\|`, from the field index |
 
 `complete: false` means Pass 2 ranked a short pool. The results themselves
@@ -403,8 +406,8 @@ over the postings: the `tenant_id` case above. A filtered row is judged
 against the relevant documents the predicate keeps, and a query with none is
 left out. The *exact* row scores every match, which no index search can beat,
 and shows how far each probe falls short of it. Every predicate here matches
-more than 1,000 documents, so the store would search the index, not take the
-exact path.
+more than 1,000 documents, so Part 1's rule alone sends it to the index;
+these rows are the index search, which Part 3's planner may or may not pick.
 
 nDCG is given at @10 / @20 / @30 / @40 / @50 / @100.
 
@@ -456,116 +459,232 @@ Three things stand out:
   The only other loss is 0.001 at @40 for FiQA's 5,760 matches at 64
   postings.
 - **A rare predicate makes it read most of the store.** For 1,440 matches,
-  2.5% of FiQA, adaptive read about 680 of 981 postings, which took 5.5 to
-  6.5 ms. That is still far cheaper than the exact path, which cost about
-  30 µs per match on every row: 44 ms for 1,440 matches, 168 ms for 5,760,
-  847 ms for 28,800. That cost is what Part 3's planner weighs.
+  2.5% of FiQA, adaptive read about 680 of 981 postings, which took about
+  5.2 ms at the median. The exact path scores those 1,440 matches in 1.0 ms
+  and returns the exact ranking, so for this predicate reading on is the
+  wrong choice. Part 3's planner makes that choice (its *Measured*, below,
+  has the exact path's cost for every predicate).
 
-## Part 3. The planner: exact or inline?
+## Part 3. The planner: exact or inline? (built)
 
 ### Why the rule from Part 1 is not enough
 
 Part 1 sends a predicate to the exact path when it matches at most 1,000
 documents. That rule is safe, but it gives up too early.
 
-Take the predicate matching 1,200 documents. It is above the rule, so it runs
-inline. Wave 1 finds about 300 matches, a rate of about 1.2 per 100 entries,
-so filling the pool means reading about 83,000 entries: most of the store,
-about 8.3 ms. The exact path would score the 1,200 matches in about 1.8 ms
-and return the exact answer.
+Take a predicate matching 1,200 documents, spread evenly over the example
+store. It is above the rule, so it runs inline. To find 1,000 matches at 1.2
+per 100 entries, an adaptive search must read about 83,000 entries, most of
+the store, which takes about 5.6 ms. The exact path would score the 1,200
+matches in about 0.9 ms and return the exact answer.
 
-The planner makes this choice by comparing what the two strategies would
-cost.
+The planner makes this choice by comparing what the two paths would cost.
 
 ### The cost model
 
-Two costs, both in time on one core:
+The exact path's work is the same for every match: read its whole-document
+code by key, and score it. So its cost is a small fixed time plus a time per
+match.
 
-- **Exact:** about **1.5 µs per match**, for one read by key and one score.
-  Call it `c_exact`.
-- **Inline:** about **0.1 µs per entry read**. Call it `c_entry`. An inline
-  search reads at least wave 1, and, if the matches are spread evenly, about
-  `T × E / |M|` entries to find `T` matches, where `E` is the store's total
-  entry count.
+The inline path's work has three parts. Pass 1 reads entries, at a time per
+entry. Pass 2 then reads and scores up to `T` candidates, which is the same
+work the exact path does for as many matches. And each search pays a fixed
+time to rank the postings and start each wave's reads.
+
+The constants were fitted to the frozen eval's FiQA sweep, single client
+(*Measured*, below), and are kept in `service/filter_plan.rs`. They are not
+settings:
+
+| Constant | Value | What it is |
+|---|---:|---|
+| `EXACT_NS_PER_MATCH` | 580 ns | reading and scoring one whole-document code (also Pass 2's cost per candidate) |
+| `EXACT_FIXED_NS` | 0.22 ms | the exact path's time whatever the matches |
+| `INLINE_NS_PER_ENTRY` | 50 ns | Pass 1's time per entry read |
+| `INLINE_FIXED_NS` | 0.83 ms | ranking postings and starting the reads |
+
+How many entries the inline path reads depends on where the matches are,
+which the planner does not know. It assumes they are spread evenly. Then a
+search must read about `T × E ÷ |M|` entries to find `T` matches, where `E` is
+the store's total entry count. It never reads less than its first wave,
+`max_probes` postings of average size, and a fixed probe reads exactly that.
 
 So for a predicate with `|M|` matches:
 
-- exact costs `c_exact × |M|`;
-- inline costs `c_entry × max(wave 1's entries, T × E / |M|)`.
+- exact costs `0.22 ms + 580 ns × |M|`;
+- inline costs `0.83 ms + 50 ns × max(first wave, T × E ÷ |M|) + 580 ns × T`.
 
 The planner picks the cheaper, after one rule that needs no model: with
 `|M| ≤ T` it always takes the exact path, as Part 1 already does.
 
-The two constants are estimates from `Pass1-Latency-And-Code-Width-Design.md`
-(`musics_200k`, one client, 1,024 probes: 18.3 ms for 161,049 entries, about
-1.5 ms of it Pass 2). The sweep in *How it is judged* replaces them with
-measured values, kept in `defaults.rs`. They are not user settings.
-
 ### Working it through
 
-For the example store (`E` = 100,000, `T` = 1,000, wave 1 = 25,600 entries):
+For the example store (`E` = 100,000, `T` = 1,000, a first wave of 25,600
+entries):
 
 | Matches | Exact | Inline | Planner picks |
 |---:|---:|---:|---|
-| 500 | 0.75 ms | 20 ms (wave 1 finds only 128) | exact (`\|M\| ≤ T`) |
-| 1,200 | 1.8 ms | 8.3 ms | exact |
-| 3,000 | 4.5 ms | 3.3 ms | inline |
-| 30,000 | 45 ms | 2.6 ms (wave 1 is enough) | inline |
+| 500 | 0.5 ms | — | exact (`\|M\| ≤ T`) |
+| 1,200 | 0.9 ms | 5.6 ms (reads 83,000 entries) | exact |
+| 3,000 | 2.0 ms | 3.1 ms (reads 33,000 entries) | exact |
+| 5,000 | 3.1 ms | 2.7 ms (the first wave is enough) | inline |
+| 30,000 | 17.6 ms | 2.7 ms | inline |
 
-Exact cost grows with the matches, and inline cost shrinks with them, so
-there is a crossover. Setting the two equal gives
-`|M| = sqrt(T × E × c_entry / c_exact)`. For the example store that is about
-2,600 matches, 2.6% of the store. The crossover grows with the square root of
-the store's size:
+The exact path's cost grows with the matches. The inline path's falls as the
+matches grow, until its first wave alone holds enough, and then stays flat.
+So there is one crossover, here at about 4,300 matches, 4.3% of the store.
+
+Where the crossover falls depends on the store's size:
 
 | Store | Entries `E` | Exact path below about | As a share of documents |
 |---|---:|---:|---:|
-| Example store | 100,000 | 2,600 | 2.6% |
-| FiQA (57,638 documents) | at most 173,000 | 3,400 | 6% |
-| 1M documents, 3 chunks each | about 3,000,000 | 14,000 | 1.4% |
+| Example store | 100,000 | 4,300 | 4.3% |
+| FiQA (57,600 documents, 981 postings) | 112,898 | 4,600 | 8% |
+| 1M documents, 3 entries each, 25,000 postings | 3,000,000 | 17,000 | 1.7% |
 
-So a large store sends a smaller share of predicates to the exact path, but
-more documents. A tenant filter on a store with many tenants matches few
-documents per tenant, and takes the exact path.
+In a small store the first wave covers a large share of the entries, so the
+crossover is where the exact path's cost meets that wave's. In a large store
+the first wave covers a small share, and the crossover is where the two
+costs meet while the inline search is still reading on. It then grows with
+the square root of the store's size, `sqrt(T × E × 50 ÷ 580)`. A large store
+sends a smaller share of predicates to the exact path, but more documents. A
+tenant filter on a store with many tenants matches few documents per tenant,
+and takes the exact path.
 
 ### Changing its mind mid-search
 
 The inline estimate assumes the matches are spread evenly. Part 2's
-`category = 'sports'` predicate breaks that. It matches 3,000 documents, so
-the planner chooses inline, expecting 3.3 ms. Wave 1 finds only 50 matches.
+`category = 'sports'` predicate breaks that: its matches sit together, in the
+part of the index where sports documents are filed. Say it matches 6,000
+documents. The planner expects the inline path's flat 2.7 ms against the exact
+path's 3.7 ms, and chooses inline. But the query is about rowing, filed
+elsewhere, and wave 1 finds only 50 matches.
 
-After every wave the search redoes the estimate with the measured rate. Here
-the rate is 50 in 25,600 entries, so the 950 matches still missing would take
-about 486,000 more entries: about 49 ms, and more than the store holds. The
-exact path would take 4.5 ms for all 3,000 matches. So the search stops
-widening and runs the exact path. The response reports `inline_then_exact`.
+Between waves the search redoes the estimate, with the rate it measured
+instead of the assumed one (`exact_is_cheaper`). Here the rate is 50 in
+25,600 entries, so the 950 matches still missing would take about 486,000
+more entries, about 24 ms, more than the store holds. Scoring all 6,000
+matches takes 3.7 ms. So the search stops reading, before Pass 2, and runs
+the exact path. The response reports `inline_then_exact`, and its `probe`
+shows what the search read before it handed over.
+
+What was read is spent either way, so the comparison counts only what is
+still to come: the entries still to read and Pass 2, against the whole exact
+path. A first wave that finds no match at all gives no rate, and the matches
+may lie anywhere, so the search hands over at once.
 
 The search does not reuse what it read, because the exact path scores every
-match anyway. The waste is bounded: the search switches as soon as the
-estimate turns against inline, which is at most about one wave later than a
-perfect planner would have known. Here it spent 2.6 ms on wave 1 and 4.5 ms
-on the exact path, 7.1 ms against the 4.5 ms of choosing exact at the start.
-In general the switch costs at most about twice the cheaper strategy. AlloyDB
-switches the same way, from inline filtering to pre-filtering, when a filter
-turns out more selective than its statistics said.
+match anyway. The waste is bounded by what was read before the switch, which
+is the first wave plus at most the waves whose estimates still favoured
+inline. Here it spent about 2.1 ms on wave 1, so 5.8 ms in all against the
+3.7 ms of choosing exact at the start. AlloyDB switches the same way, from
+inline filtering to pre-filtering, when a filter turns out more selective
+than its statistics said.
 
 ### Under the `fixed` strategy
 
-A store with `probe_strategy: fixed` never widens, so its inline cost is wave
-1's alone, 2.6 ms in the example, whatever the predicate. The planner still
-sends predicates with `|M| ≤ T` to the exact path, and above that compares
-the exact path with that fixed cost. So a predicate a little above `T` runs
-inline and comes up short, and the response says so with
-`complete: false`. That is the trade a store makes by choosing `fixed`: a
-bounded cost per query rather than a full pool.
+A store with `probe_strategy: fixed` never widens, so its inline cost is its
+first wave's alone, 2.7 ms in the example, whatever the predicate, and it has
+no later wave at which to hand over. The planner still sends predicates with
+`|M| ≤ T` to the exact path, and above that compares the exact path with that
+fixed cost. So a rare predicate above `T` can run inline and come up short,
+and the response says so with `complete: false`. That is the trade a store
+makes by choosing `fixed`: a bounded cost per query rather than a full pool.
 
-### Overrides
+### The setting and its overrides
 
-A request can force a strategy with `filter_strategy`: `auto` (the default),
-`exact` or `inline`. This serves evaluation, comparing the two on a real
-query, and gives a way out if the model misjudges a workload. A request can
-also override the store's `probe_strategy` and `probe_ceiling`. `inline` with
-`probe_strategy: fixed` reproduces the inline search of a fixed probe exactly.
+`filter_strategy` is a search setting like `probe_strategy`: in each store's
+`vector_index.search`, with a config default, and overridable per request.
+`auto` (the default) plans as above. `exact` always scores every match, and
+`inline` always reads the index; neither hands over. They serve evaluation,
+comparing the two on a real query, and are a way out, per store or per
+request, if the cost model misjudges a workload. `inline` with
+`probe_strategy: fixed` reproduces the inline search of a fixed probe
+exactly.
+
+### Measured
+
+The frozen eval runs the planner on the same index and queries as Part 2's
+*Measured* (`MINNAL_BENCH_ADAPTIVE=1`, `eval/frozen_eval/adaptive.rs`; gemma,
+one client, the commit that built Part 3). Its `auto` rows take the doc
+store's steps: the planner's path, the inline search with its hand-over, and
+the exact path after a hand-over. They are compared with the exact path and
+with the adaptive inline search, which is what Part 2 runs for every
+predicate above 1,000 matches. The eval hands the exact path the matches'
+keys directly; the doc store also turns the field index's rows into keys,
+which this does not time.
+
+There are two kinds of predicate. *Spread* predicates keep every 2nd, 5th,
+10th, 20th or 40th document by row, unrelated to topic, so the matches are
+spread as the cost model assumes. *Topic* predicates give each document one
+of 40 topics (the nearest of 40 evenly spaced documents' embeddings) and keep
+one or two topics, so the matches sit together. A query is judged only if
+the predicate keeps one of its relevant documents, so the judged queries are
+on the predicate's topic, near its matches.
+
+**At the default settings** (`max_probes` 256), on FiQA, median latency:
+
+| Matches | Kind | `auto` takes | Exact | Inline (adaptive) | `auto` |
+|---:|---|---|---:|---:|---:|
+| 28,800 | spread | inline | 17.6 ms | 3.2 ms | 3.3 ms |
+| 11,520 | spread | inline | 7.3 ms | 2.8 ms | 2.8 ms |
+| 10,816 | topic | inline | 6.9 ms | 3.1 ms | 3.1 ms |
+| 6,674 | topic | inline | 4.4 ms | 2.6 ms | 2.7 ms |
+| 5,760 | spread | inline | 3.6 ms | 2.5 ms | 2.6 ms |
+| 3,775 | topic | exact | 2.4 ms | 2.8 ms | 2.7 ms |
+| 2,880 | spread | exact | 2.0 ms | 2.7 ms | 2.0 ms |
+| 1,440 | spread | exact | 1.0 ms | 5.2 ms | 1.0 ms |
+
+The model put the crossover at about 4,600 matches. Measured, it lies between
+3,775 (exact faster) and 5,760 (inline faster), and `auto` took the faster
+path for every predicate. The 3,775-match row has only 10 judged queries;
+over all 648 queries the exact path and `auto` both take 2.4 ms.
+
+Where `auto` takes the inline path it runs the same search, so its nDCG is
+the inline search's. Where it takes the exact path, nDCG becomes the exact
+ranking's, at @10 / @20 / @30 / @40 / @50 / @100:
+
+| Matches | Inline (adaptive) | `auto` (exact) |
+|---:|---|---|
+| 2,880 | 0.724 / 0.736 / 0.736 / 0.745 / 0.747 / 0.747 | 0.728 / 0.740 / 0.740 / 0.750 / 0.750 / 0.751 |
+| 1,440 | 0.792 / 0.797 / 0.802 / 0.802 / 0.802 / 0.805 | 0.802 / 0.807 / 0.811 / 0.811 / 0.811 / 0.815 |
+| 3,775 (topic) | 0.717 / 0.717 / 0.717 / 0.717 / 0.728 / 0.761 | 0.717 / 0.717 / 0.717 / 0.717 / 0.717 / 0.760 |
+
+On the spread predicates the exact ranking is better at every cutoff. On the
+topic predicate, with 10 queries, it is equal to @40 and 0.011 lower at @50:
+the exact path ranks every match by Pass 2's estimate, so an irrelevant match
+the index search never found can rank above a relevant one.
+
+**At `max_probes` 16**, a store tuned for speed, the first wave is small and
+the adaptive search reads on much further for a rare predicate, so the exact
+path's lead is larger: for 1,440 matches the adaptive search read 662
+postings in 5.1 ms, `auto` took 1.0 ms; for 2,880, 3.5 ms against 2.0 ms. On
+SciFact (5,183 documents) a predicate keeping half the store, 2,592 matches,
+ran inline under `auto`, 1.5 ms against the exact path's 1.7 ms.
+
+**The hand-over** needs a query that finds the matches sparser than the even
+spread the planner assumed. The judged queries never do, because they sit
+on the predicate's topic. So the topic predicates were also run for every
+query, on any topic, timed but not judged:
+
+| Matches | `max_probes` | Adaptive inline, p50 / p95 | `auto`, p50 / p95 | Handed over |
+|---:|---:|---|---|---:|
+| 10,816 | 16 | 2.0 / 4.2 ms | 2.0 / 4.1 ms | 2 of 648 |
+| 6,674 | 16 | 2.4 / 6.0 ms | 2.4 / 5.0 ms | 30 of 648 |
+| 6,674 | 64 | 2.3 / 4.2 ms | 2.3 / 4.4 ms | 3 of 648 |
+| 6,674 | 256 | 2.7 / 3.0 ms | 2.6 / 2.9 ms | 0 of 648 |
+| 3,775 | 256 | 4.3 / 7.1 ms | 2.4 / 2.6 ms (exact) | — |
+
+The hand-over fires for the off-topic queries of a predicate just above the
+crossover, at a small `max_probes`, and trims the slow tail: at 6,674 matches
+and 16 postings, p95 went from 6.0 to 5.0 ms. At the default 256 postings the
+first wave already holds enough matches, and it never fires. Most of the
+planner's gain comes from choosing the exact path at the start: for the
+3,775-match topic over every query, the adaptive search read 567 postings,
+4.3 ms at the median and 7.1 ms at p95, where the exact path took 2.4 and
+2.6 ms.
+
+Not measured yet: latency under concurrent searches, the row-to-key
+conversion the doc store adds to the exact path, and qwen embeddings.
 
 ## Part 4. A cheaper inline check (if measurement calls for it)
 
@@ -689,7 +808,10 @@ under `semantic_search/service/`:
   stopping rules, for filtered and unfiltered searches alike (`Waves`), and
   the documents the waves found (`Found`).
 - **`pass1.rs`** (built): scoring one wave's entries, which every wave shares.
-- **`filtered.rs`**: the planner and the switch to the exact path.
+- **`filter_plan.rs`** (built): the cost model, the planner (`choose`), the
+  test for handing over mid-search (`exact_is_cheaper`, which `Waves` calls
+  between waves), and the filtered search that can hand over
+  (`search_filtered_with_report`).
 
 `search_with_report` runs every search, filtered or not, through the waves
 and returns its `ProbeReport` beside the results; `search` is the same search
@@ -697,18 +819,21 @@ without the report. Under `fixed`, or when wave 1 is enough, it reads one wave
 and scores its documents in the scan's own buffers. Only from a second wave on
 are documents merged by id, keeping each one's best chunk.
 
-For the planner, the doc store would pass the filter and `|M|` down. The
-filter would become a small trait (check a key, count the matches, list their
-keys) that `RowFilter` implements in `db`, so `semantic_search` never sees the
-row map.
+The doc store's `search_semantic_filtered` runs the plan: it counts the
+matches (the field index's `total`), asks `choose` for the path, and runs the
+inline search with the match count, so the waves can hand over. After a
+hand-over it turns the matches into keys and runs the exact path, as it does
+when the plan chose it. `semantic_search` sees only a test on a key and a
+count, never the row map.
 
-The two search settings are in each store's `vector_index.search`, with
+The three search settings are in each store's `vector_index.search`, with
 defaults in `defaults.rs` and the usual config-file mapping, sample entry and
-config report row: `probe_strategy` (`fixed` or `adaptive`) and
-`probe_ceiling`. Like `max_probes`, they are copied into a store's schema when
-it enables semantic search, so the server's
-`[semantic_search.search_defaults]` sets them for new stores only. A request
-can override both.
+config report row: `probe_strategy` (`fixed` or `adaptive`), `probe_ceiling`
+and `filter_strategy` (`auto`, `exact` or `inline`). Like `max_probes`, they
+are copied into a store's schema when it enables semantic search, so the
+server's `[semantic_search.search_defaults]` sets them for new stores only. A
+request can override all three. The search strategies' types are in
+`vector_index/search_strategy.rs`.
 
 ## How it is judged
 
@@ -724,8 +849,15 @@ can override both.
    postings it read returns, which fails if documents met in several waves
    lose their best chunk, and that a filtered search reads on until it has
    its target, or reads everything and returns what the exact path returns.
-   The switch to the exact path belongs to Part 3, with its own test.
-3. **A selectivity sweep on FiQA**, with gemma and qwen. Every document gets a
+3. **The planner and the hand-over** (built). Unit tests check that a
+   predicate matching at most `T` documents always takes the exact path,
+   that `exact` and `inline` are obeyed, that `auto` crosses from exact to
+   inline once as the matches grow, and that the hand-over follows the
+   measured rate. A search test checks that a filtered search whose first
+   wave finds no match hands over, and that one whose matches are too many
+   to score never does and equals the search without the count. A doc-store
+   test checks `exact` and `inline` by name.
+4. **A selectivity sweep on FiQA**, with gemma and qwen. Every document gets a
    synthetic field in two forms: *independent* (a hash of the id) and
    *topic-linked* (the document's cluster under a k-means of its
    embeddings). Predicates select 0.1%, 0.3%, 1%, 3%, 10%, 30% and 70% of the
@@ -738,10 +870,12 @@ can override both.
    - latency at 1 and 16 clients;
    - entries and postings read, waves, and the strategy chosen;
    - postings read that held no match, which decides Part 5.
-4. **The cost constants** come from the sweep's single-client runs, and the
+5. **The cost constants** come from the sweep's single-client runs, and the
    crossover is checked: `auto` should be within about 10% of the cheaper
-   forced strategy at every selectivity.
-5. **Without a predicate:**
+   forced strategy at every selectivity. Done on FiQA with the frozen eval's
+   spread and topic predicates (Part 3, *Measured*); the full sweep, with
+   qwen and 16 clients, is still to run.
+6. **Without a predicate:**
    - at the default settings on FiQA and `musics_200k`, `adaptive` reads the
      same postings and returns the same results as `fixed`, and the engine
      benchmark's search numbers do not change;
@@ -755,12 +889,12 @@ can override both.
 ## Order of work
 
 1. Part 1, the exact path, taken when `|M| ≤ T`. Built.
-2. The sweep harness, measuring the inline search against a forced exact
-   path. It confirms how short the pool runs and gives the cost constants.
-   Then the planner, choosing exact or inline without waves.
-3. Part 2: the waves, the stopping rules, the `probe_strategy` and
+2. Part 2: the waves, the stopping rules, the `probe_strategy` and
    `probe_ceiling` settings, and the response's `probe` and `filter` objects.
-   Built. The switch to the exact path mid-search comes with the planner.
+   Built.
+3. Part 3: the planner, the `filter_strategy` setting and the switch to the
+   exact path mid-search, with its cost constants from the frozen eval's
+   FiQA sweep. Built.
 4. Part 4a or 4b, if the sweep shows the cost per entry matters.
 5. Part 5, only if the sweep shows inline searches reading many postings that
    hold no match.
@@ -768,8 +902,11 @@ can override both.
 ## Decisions
 
 Part 2 is built with the proposed answer to questions 1, 2, 3 and 6, and the
-user chose question 5's: `adaptive` is the default. The measurements under
-*Measured* can still revisit them.
+user chose question 5's: `adaptive` is the default. Part 3 is built with
+`auto` as the default `filter_strategy`, and with `filter_strategy` a store
+setting as well as a request override, so a store can opt out of the cost
+model. The measurements under each part's *Measured* can still revisit
+them.
 
 1. **The target.** Widen until `first_pass_top_k` candidates are found
    (built: the pool the store's settings ask for), or only until `top_k`

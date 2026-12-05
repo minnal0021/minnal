@@ -367,6 +367,7 @@ The settings fall into three groups: how large postings are (`target_posting_siz
 | `search.min_probes` | 1 | 1–4,096, at most `max_probes` | Floor on the postings Pass 1 reads |
 | `search.probe_strategy` | `adaptive` | `adaptive`, `fixed` | Whether Pass 1 reads on past `max_probes` until it has `first_pass_top_k` documents |
 | `search.probe_ceiling` | 4,096 | `max_probes`–4,096 | The most postings an adaptive search reads |
+| `search.filter_strategy` | `auto` | `auto`, `exact`, `inline` | How a filtered search applies its predicate (*Predicate filtering*) |
 
 The `split_*` settings are the values of SPFresh's reference implementation (SPTAG); at the default target a posting being split holds far fewer than 1,000 chunks, so every chunk takes part in every iteration. Two server-only settings sit under `[semantic_search.maintenance]`: `threads` (default 2, 1–64: stores maintained at once) and `rebuild_threads` (default 2, 1 or 2: a rebuild's k-means threads).
 
@@ -494,7 +495,8 @@ After each wave the search counts the documents it has found (with a predicate, 
 
 - it has `first_pass_top_k` of them;
 - it has read `probe_ceiling` postings;
-- it has read every posting.
+- it has read every posting;
+- with a predicate under `filter_strategy` `auto`: scoring every match would now cost less than reading on (*Predicate filtering*, below).
 
 Otherwise it reads another wave, sized from what it has seen. The documents found per entry read so far estimate how many more entries the missing documents need, and the wave asks for a quarter more than that. A wave is also never smaller than half of everything read so far, so the total at least grows by half each wave whatever the estimate says, and reaches the ceiling in a few waves. With nothing found yet, that half is the whole wave.
 
@@ -534,13 +536,21 @@ A filtered semantic search (`POST /stores/{ns}/semantic-search/filtered`) combin
 
 Pass 1 applies `doc_filter` to each entry before scoring it, so a document that fails the test is never scored and never reaches Pass 2, which does not test it again. Because the test runs before the top `first_pass_top_k` are chosen, it is a **pre-filter**: a selective condition still gets up to `top_k` matching results, rather than whatever survives of an unfiltered top 100.
 
-Pass 1 still sees only the matches in the postings it reads, and a match whose chunks all lie elsewhere is never found. An adaptive probe counts only matches toward its target, so it reads on until it has found `first_pass_top_k` of them (*Reading on*, above). When the condition matches few documents, even reading on would read most of the store to find them. So a condition matching at most `first_pass_top_k` documents, where Pass 1 would have nothing to choose between anyway, takes the **exact path** (`service/exact.rs`) instead:
+Pass 1 still sees only the matches in the postings it reads, and a match whose chunks all lie elsewhere is never found. An adaptive probe counts only matches toward its target, so it reads on until it has found `first_pass_top_k` of them (*Reading on*, above). When the condition matches few documents, even reading on would read most of the store to find them. So the search can take the **exact path** (`service/exact.rs`) instead:
 
 1. The matches' keys are read from the test, sorted.
 2. Their whole-document codes are read by key, 2,048 at a time.
 3. Each is scored with Pass 2's estimator, and the best `top_k` are returned.
 
-It reads no posting, and it needs no routing epoch, since whole-document codes do not depend on the partition. Its result is the true top `top_k` of the matches under Pass 2's score. `Filtered-Search-Design.md` gives the design, and the planned choice of strategy for larger conditions.
+It reads no posting, and it needs no routing epoch, since whole-document codes do not depend on the partition. Its result is the true top `top_k` of the matches under Pass 2's score.
+
+Which path a search takes depends on the condition's match count and the store's `filter_strategy` (`service/filter_plan.rs`):
+
+- A condition matching at most `first_pass_top_k` documents always takes the exact path: Pass 1 would have nothing to choose between.
+- Above that, `exact` and `inline` take that path. `auto`, the default, estimates both costs and takes the cheaper. The exact path costs a fixed time per match. The inline path costs a fixed time per entry read, and with the matches spread evenly it must read about `first_pass_top_k × entries ÷ matches` entries to find enough, at least `max_probes` postings' worth, plus a Pass 2 over `first_pass_top_k` candidates. So the exact path wins for rare conditions and the inline path for common ones.
+- An inline search under `auto` repeats the estimate between waves with the rate at which it actually found matches. When the matches turn out sparser near the query than the even spread assumed, and scoring every match has become the cheaper, it stops reading and takes the exact path; the response reports `inline_then_exact`.
+
+`Filtered-Search-Design.md` gives the design and the measured costs.
 
 How the test is built depends on how many documents match:
 
@@ -754,6 +764,7 @@ A store's schema holds its `vector_index` settings. `[semantic_search.maintenanc
 | `search.min_probes` | `1` | Floor on postings read, for requests that lower `max_probes`. |
 | `search.probe_strategy` | `adaptive` | `adaptive`: read on past `max_probes` until Pass 1 has `first_pass_top_k` documents; `fixed`: stop at `max_probes`. |
 | `search.probe_ceiling` | `4096` | The most postings an adaptive search reads; at least `max_probes`. |
+| `search.filter_strategy` | `"auto"` | How a filtered search applies its predicate: by estimated cost, or always `exact` or `inline`. |
 | `search.first_pass_top_k` | `1000` | Candidates kept after Pass 1 for dense re-ranking. |
 | `search.top_k` | `100` | Results returned. |
 | `maintenance.*` | see §3.6 | How the store's partition splits, reassigns and merges. |
