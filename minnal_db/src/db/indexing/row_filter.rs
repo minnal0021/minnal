@@ -69,7 +69,7 @@ impl RowFilter {
     /// once per key: with every scoring thread checking at once, a lock per
     /// key made the check no faster on the thread pool than on one thread.
     /// The lock covers only in-memory probes, one per key, so the caller
-    /// bounds `keys` (the filtered search's Pass 1 passes 1,024). Every put
+    /// bounds `keys` (the filtered search's Pass 1 passes 128). Every put
     /// to the store waits for the holds in progress: measured in
     /// `Filtered-Search-Design.md` → 4c.
     pub(crate) fn contains_each(&self, keys: &[&[u8]], out: &mut [bool]) {

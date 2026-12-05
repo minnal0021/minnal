@@ -12,9 +12,12 @@ use rayon::prelude::*;
 use super::{DocFilter, MIN_ONE_BIT_ENTRIES_PER_TASK, SemanticSearchConfig, doc_id_hex};
 
 /// Entries whose documents are checked against a predicate at a time; a test
-/// that takes a lock holds it for one batch of in-memory lookups (about 20 µs
-/// for the row map's).
-const CHECK_BATCH: usize = 1_024;
+/// that takes a lock holds it for one batch of in-memory lookups. Every write
+/// to the store waits for the holds in progress, so a batch is kept small:
+/// 128 cut writes' p99 wait three- to fourfold against 1,024 at light search
+/// load, at no measured cost to the search (`Filtered-Search-Design.md` →
+/// 4c).
+pub(crate) const CHECK_BATCH: usize = 128;
 use crate::semantic_search::cluster::IvfLayout;
 use crate::semantic_search::index::distance_estimator::Pass1Estimator;
 use crate::semantic_search::index::vector_index::{QuantisationStyle, SparseScan, VectorIndex};
@@ -220,36 +223,47 @@ impl<'a, L: IvfLayout + ?Sized> Pass1Scorer<'a, L> {
         doc_orders: &mut [DocOrder],
     ) {
         let n_query = self.queries.len().max(1);
-        let batches_per_task = (MIN_ONE_BIT_ENTRIES_PER_TASK / self.pass1_bits).div_ceil(CHECK_BATCH);
+        // Tasks of exactly the floor's size, each checking and scoring its
+        // entries a batch at a time, so the batch size never changes how the
+        // work is split: letting rayon split a list of 128-entry batches at
+        // the floor gave a 256-posting search fewer tasks than 1,024-entry
+        // batches did, and a lone filtered search 0.3-0.5 ms more latency
+        // (`Filtered-Search-Design.md` → 4c).
+        let task = (MIN_ONE_BIT_ENTRIES_PER_TASK / self.pass1_bits).next_multiple_of(CHECK_BATCH);
         entry_maxes
-            .par_chunks_mut(n_query * CHECK_BATCH)
-            .zip(kept.par_chunks_mut(CHECK_BATCH))
-            .zip(doc_orders.par_chunks_mut(CHECK_BATCH))
+            .par_chunks_mut(n_query * task)
+            .zip(kept.par_chunks_mut(task))
+            .zip(doc_orders.par_chunks_mut(task))
             .enumerate()
-            .with_min_len(batches_per_task)
             .for_each_init(
                 || (Vec::<u64>::new(), Vec::<&[u8]>::new(), Vec::<bool>::new()),
-                |(words_buf, ids, passes), (batch, ((rows, kept), doc_orders))| {
-                    let start = batch * CHECK_BATCH;
-                    ids.clear();
-                    ids.extend((start..start + kept.len()).map(|i| scan.get(i).map_or(&[][..], |(_, doc_id, _)| doc_id)));
-                    passes.clear();
-                    passes.resize(kept.len(), false);
-                    filter.contains_each(ids, passes);
-                    for (j, row) in rows.chunks_mut(n_query).enumerate() {
-                        if !passes[j] {
-                            continue;
+                |(words_buf, ids, passes), (t, ((rows, kept), doc_orders))| {
+                    let batches = rows
+                        .chunks_mut(n_query * CHECK_BATCH)
+                        .zip(kept.chunks_mut(CHECK_BATCH))
+                        .zip(doc_orders.chunks_mut(CHECK_BATCH));
+                    for (b, ((rows, kept), doc_orders)) in batches.enumerate() {
+                        let start = t * task + b * CHECK_BATCH;
+                        ids.clear();
+                        ids.extend((start..start + kept.len()).map(|i| scan.get(i).map_or(&[][..], |(_, doc_id, _)| doc_id)));
+                        passes.clear();
+                        passes.resize(kept.len(), false);
+                        filter.contains_each(ids, passes);
+                        for (j, row) in rows.chunks_mut(n_query).enumerate() {
+                            if !passes[j] {
+                                continue;
+                            }
+                            let Some((cluster_id, doc_id, raw_bytes)) = scan.get(start + j) else {
+                                continue;
+                            };
+                            let entry = Pass1Entry {
+                                cluster_id,
+                                doc_id,
+                                raw_bytes,
+                            };
+                            kept[j] = self.score_entry(&entry, words_buf, row);
+                            doc_orders[j] = DocOrder::new(doc_id, start + j);
                         }
-                        let Some((cluster_id, doc_id, raw_bytes)) = scan.get(start + j) else {
-                            continue;
-                        };
-                        let entry = Pass1Entry {
-                            cluster_id,
-                            doc_id,
-                            raw_bytes,
-                        };
-                        kept[j] = self.score_entry(&entry, words_buf, row);
-                        doc_orders[j] = DocOrder::new(doc_id, start + j);
                     }
                 },
             );

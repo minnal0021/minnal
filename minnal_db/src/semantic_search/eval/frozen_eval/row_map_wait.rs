@@ -12,9 +12,9 @@
 //!   is timed whole: the wait for the lock plus one in-memory lookup.
 //! - **Searches**: 1, 4 or 16 threads, each running fixed-probe searches at
 //!   [`PROBES`] postings back to back with the 60% row-map predicate. The
-//!   filter is wrapped so it checks Pass 1's batches of 1,024 in smaller
-//!   batches, one lock per batch ([`BATCHES`]; 1 is a lock per entry), and
-//!   times each.
+//!   filter is wrapped to time each hold of the read lock; it can also split
+//!   Pass 1's batches of `CHECK_BATCH` entries into smaller holds
+//!   ([`BATCHES`]).
 //!
 //! Each search count is run with the writers on the same store, with the
 //! writers on another store whose row map no search reads (the wait a busy
@@ -30,7 +30,7 @@ use super::inline_cost::{InlineCost, key};
 use crate::db::indexing::row_filter::RowFilter;
 use crate::kv_store::KVStore;
 use crate::semantic_search::cluster::ProbeSettings;
-use crate::semantic_search::service::{DocFilter, SemanticSearchConfig, search_with_report};
+use crate::semantic_search::service::{CHECK_BATCH, DocFilter, SemanticSearchConfig, search_with_report};
 
 /// The namespace the predicate is built on (apart from the inline-cost one,
 /// so both measurements can run in one eval).
@@ -43,8 +43,12 @@ const WRITERS: usize = 4;
 const PAUSE: Duration = Duration::from_micros(250);
 /// Searches running at once.
 const SEARCHES: [usize; 3] = [1, 4, 16];
-/// Entries checked under one hold of the read lock.
-const BATCHES: [usize; 4] = [1_024, 128, 16, 1];
+/// Entries checked under one hold of the read lock: Pass 1's batch, and a
+/// smaller one for comparison.
+const BATCHES: [usize; 2] = [CHECK_BATCH, 16];
+/// Shards the holds are recorded in, by rayon thread, so recording them
+/// takes no lock the scoring threads share.
+const SHARDS: usize = 64;
 /// Postings each search reads.
 const PROBES: usize = 256;
 /// How long each run lasts.
@@ -75,12 +79,12 @@ impl Writers {
 
 /// The row-map filter, checking each of Pass 1's batches in batches of
 /// `batch` (one hold of the read lock each) and recording the longest hold
-/// per Pass-1 batch, so the record costs one push per 1,024 entries.
+/// per Pass-1 batch in the calling thread's shard.
 #[derive(Clone, Copy)]
 struct TimedFilter<'a> {
     inner: &'a RowFilter,
     batch: usize,
-    holds: &'a Mutex<Vec<u64>>,
+    holds: &'a [Mutex<Vec<u64>>],
 }
 
 impl DocFilter for TimedFilter<'_> {
@@ -99,7 +103,8 @@ impl DocFilter for TimedFilter<'_> {
             self.inner.contains_each(ids, out);
             longest = longest.max(t.elapsed().as_nanos() as u64);
         }
-        self.holds.lock().push(longest);
+        let shard = rayon::current_thread_index().unwrap_or(0) % self.holds.len();
+        self.holds[shard].lock().push(longest);
     }
 }
 
@@ -125,14 +130,13 @@ impl InlineCost<'_> {
         let other = coordinator.get_store_by_name(OTHER_NS).expect("other store");
         let keys: Vec<Vec<u8>> = live.iter().map(|&d| key(d)).collect();
 
-        let mut plan = vec![(0, 1_024, Writers::Same)];
+        let mut plan = vec![(0, CHECK_BATCH, Writers::Same)];
         for searches in SEARCHES {
             for batch in BATCHES {
                 plan.push((searches, batch, Writers::Same));
             }
-            plan.push((searches, 1_024, Writers::Other));
-            plan.push((searches, 1_024, Writers::None));
-            plan.push((searches, 1, Writers::None));
+            plan.push((searches, CHECK_BATCH, Writers::Other));
+            plan.push((searches, CHECK_BATCH, Writers::None));
         }
         let mut runs = Vec::new();
         for (searches, batch, writers) in plan {
@@ -151,7 +155,7 @@ impl InlineCost<'_> {
             ..self.config.clone()
         };
         let handle = tokio::runtime::Handle::current();
-        let holds = Mutex::new(Vec::new());
+        let holds: Vec<Mutex<Vec<u64>>> = (0..SHARDS).map(|_| Mutex::new(Vec::new())).collect();
         let filter = TimedFilter {
             inner: filter,
             batch,
@@ -206,7 +210,7 @@ impl InlineCost<'_> {
             batch,
             writers,
             writes,
-            holds: holds.into_inner(),
+            holds: holds.into_iter().flat_map(Mutex::into_inner).collect(),
             search_ns,
         }
     }
@@ -253,7 +257,7 @@ fn report(runs: &[Run], docs: usize) -> String {
     }
     let _ = writeln!(
         md,
-        "\nThe searches: searches a second, latency in ms, and the longest read-lock hold in each 1,024 entries, µs:\n"
+        "\nThe searches: searches a second, latency in ms, and the longest read-lock hold in each of Pass 1's batches, µs:\n"
     );
     let _ = writeln!(
         md,

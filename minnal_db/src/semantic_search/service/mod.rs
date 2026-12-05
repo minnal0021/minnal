@@ -15,6 +15,8 @@ mod probe_waves;
 pub use doc_filter::DocFilter;
 pub use exact::search_exact;
 pub use filter_plan::{FilterPath, FilterPlanInput, search_filtered_with_report};
+#[cfg(all(test, feature = "doc-store"))]
+pub(crate) use pass1::CHECK_BATCH;
 
 use pass1::{Pass1Entry, Pass1Scorer};
 use pass2::{DenseScorer, TopK};

@@ -10,7 +10,7 @@
 //! The scanned documents are then checked against four predicate tests, each
 //! timed three ways: one entry at a time on one thread; one entry at a time on
 //! the rayon pool, in the tasks Pass 1 scores in; and on the pool in batches of
-//! 1,024 entries ([`DocFilter::contains_each`]), as Pass 1 checks them:
+//! `CHECK_BATCH` entries ([`DocFilter::contains_each`]), as Pass 1 checks them:
 //!
 //! - **free**: a lookup by row in a `Vec<bool>`, the eval's own test and the
 //!   floor any test is measured against;
@@ -42,15 +42,13 @@ use crate::semantic_search::NamespaceIvf;
 use crate::semantic_search::cluster::{ProbeSettings, select_probes};
 use crate::semantic_search::eval::frozen::Frozen;
 use crate::semantic_search::index::vector_index::SparseScan;
-use crate::semantic_search::service::{DocFilter, SemanticSearchConfig, search_with_report};
+use crate::semantic_search::service::{CHECK_BATCH, DocFilter, SemanticSearchConfig, search_with_report};
 use crate::semantic_search::vector_kv::{DbVectorStore, sparse_vectors_ns};
 
 /// `max_probes` measured.
 const PROBES: [usize; 3] = [64, 256, 1024];
 /// Entries per rayon task, as Pass 1 scores 1-bit codes.
 const TASK_ENTRIES: usize = 4_096;
-/// Entries per batch, as Pass 1 checks them.
-const CHECK_BATCH: usize = 1_024;
 /// The namespace the predicates are built on.
 const FILTER_NS: &str = "eval_filter";
 

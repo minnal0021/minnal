@@ -771,25 +771,28 @@ the 60% row-map predicate added 0.61 ms to a 3.64 ms search, 17%.
 
 ### 4b. The check: one lock per batch (built)
 
-Each of Pass 1's scoring tasks takes its entries 1,024 at a time, in three
-steps:
+Pass 1 splits its scoring into tasks of 4,096 entries (for 1-bit codes; the
+task floor, divided by the code width). Each task takes its entries 128 at a
+time, in three steps:
 
 1. It collects the document keys of the batch's entries.
 2. It checks them all with one call (`RowFilter::contains_each`, reached
    through the `DocFilter` trait in `service/doc_filter.rs`). For the row
-   map, that call takes the read lock once, looks up all 1,024 keys, and
+   map, that call takes the read lock once, looks up all 128 keys, and
    releases it.
 3. It scores the entries that passed.
 
-The check costs 2.7 ns per entry on the pool, about what the key set costs.
-In a whole search at 256 postings the 60% row-map predicate adds 0.10 ms,
-where a lock per entry added 0.61 ms; at 64 postings the difference is
-within noise, where a lock per entry added 0.30 ms. The results are the
-same either way: a batch checks each document exactly as a single check
-does.
+Measured with batches of 1,024 entries, the check costs 2.7 ns per entry on
+the pool, about what the key set costs, and the 60% row-map predicate adds
+0.10 ms to a whole search at 256 postings, where a lock per entry added
+0.61 ms. With batches of 128, a whole search with the 60% row-map predicate
+is within 0.1 ms of one with the free test at both 64 and 256 postings. The
+results are the same either way: a batch checks each document exactly as a
+single check does.
 
 Holding the lock for a whole batch has a cost outside the search: writes to
-the store wait for it. Section 4c measures that wait.
+the store wait for it. Section 4c measures that wait, and why a batch is 128
+entries.
 
 The check sits inside the scoring task, not in a pass of its own before
 scoring: such a pass walks the entries a second time, and measured, that
@@ -807,7 +810,7 @@ lazy checks have almost nothing left to save. They would also move the check
 after scoring, which the pre-filter rule (checked per entry, before scoring)
 does not allow. They are not built.
 
-### 4c. What the batched check costs writes (measured)
+### 4c. What the batched check costs writes (measured; 128 entries per hold built)
 
 The row map is shared by searches and writes. A filtered search only reads
 it, but every put to an indexed `str`, `uuid` or `u128` store resolves its
@@ -859,8 +862,9 @@ and 1,512 µs at 1, 4 and 16 searches. A search that asks for the lock while
 a write is queued waits too, and that wait is timed as part of its hold.
 
 **Smaller batches shorten the wait, up to a point.** The same runs with
-Pass 1's 1,024 entries checked in smaller batches, one hold of the lock per
-batch (a batch of 1 is a lock per entry):
+each of Pass 1's batches of 1,024 entries checked in smaller batches inside
+the eval's filter, one hold of the lock per batch (a batch of 1 is a lock
+per entry):
 
 | Entries per hold | Write p99 at 1 / 4 / 16 searches, µs | Write p50 at 16, µs | Searches a second at 16 | Search p50 at 1, ms |
 |--:|--:|--:|--:|--:|
@@ -870,17 +874,52 @@ batch (a batch of 1 is a lock per entry):
 | 1 | 1.9 / 64 / 592 | 1.5 | 482 | 4.35 |
 
 From 1,024 entries down to 16, the searches lose nothing measurable, and the
-waits at one and four searches shrink about tenfold. A lock per entry costs
+waits at one and four searches shrink: about threefold at 128, six- to
+twelvefold at 16. A lock per entry costs
 the searches a quarter of their throughput at 16 searches, and 0.9 ms of
 median latency at one: the cost that made Part 4b batch the check. With
 the pool fully busy, the p99 stays near a millisecond at every batch size,
 a lock per entry included. There, some thread holds the read lock nearly all
 the time, and only a lookup that takes no lock would remove that tail.
 
+**128 entries per hold (built).** Pass 1 checks 128 entries per hold of the
+lock (`CHECK_BATCH` in `service/pass1.rs`). It keeps most of what smaller
+batches gain for writes, with holds an eighth as long as 1,024's. Measured
+against 1,024 in alternating runs, two of each, with the settings above:
+
+| | 1,024 per hold | 128 per hold (built) |
+|---|--:|--:|
+| Write p99, 1 / 4 / 16 searches | 52–54 / 273–286 / 1,289–1,355 µs | 18 / 76–79 / 1,074–1,080 µs |
+| Write p50, 16 searches | 37–45 µs | 13 µs |
+| Writes over 5 µs, 16 searches | 61–63% | 64% |
+| A hold's p99 with no writers, 1 / 4 / 16 searches | 60–61 / 194–200 / 200–208 µs | 9 / 27–28 / 28 µs |
+| Search p50 with no writers, 1 / 4 / 16 searches | 3.46–3.54 / 6.48–6.61 / 24.26–24.33 ms | 3.28–3.45 / 6.39–6.53 / 23.96–24.74 ms |
+| Searches a second at 16, no writers | 658–661 | 648–665 |
+
+At light load a write's tail wait shrinks three- to fourfold. With the pool
+fully busy, the median wait shrinks threefold and the p99 by a fifth, but
+most writes still wait a little, as they do at any batch size. The searches
+are as fast as with 1,024.
+
+**The batch must not decide the tasks.** Pass 1 splits its scoring into
+tasks no smaller than the task floor, so that it wakes no more of the pool
+than the work needs (`semantic_search/CLAUDE.md` → *Keep the task floors*).
+Letting rayon split a list of 128-entry batches with that floor as its
+minimum does not give the same tasks as a list of 1,024-entry batches:
+rayon halves the list while each half stays at or above the minimum, so the
+split depends on how many items the list has. Built that way, a lone
+filtered search at 256 postings took 3.66–3.85 ms at the median against
+3.34–3.36 ms with 1,024, though throughput under load was unchanged. So
+Pass 1 cuts the entries into tasks of exactly the floor's size itself (8 at
+256 postings) and each task loops over its batches. The split rayon chose
+made writes wait less still (p99 55 µs at four searches, 830–847 µs at 16),
+because fewer threads held the lock at once; the built split gives that up
+to keep a lone search's latency.
+
 **The writes cost the searches nothing measurable.** At 1,024 entries per
 hold, a search's median latency is the same with and without the writers:
 3.46 against 3.44 ms at one search, 6.76 against 6.60 at four, and 24.57
-against 24.55 at 16.
+against 24.55 at 16. At 128 it is the same too, within 0.15 ms.
 
 **Who pays.** Only writes to a store keyed by `str`, `uuid` or `u128` wait,
 and only while that same store serves filtered searches whose predicate
@@ -888,29 +927,27 @@ matches more than 10,000 documents (a smaller one becomes a key set, which
 takes no lock). The wait comes before the write takes its bucket lock, so
 it delays that write alone, not the writes queued behind it. Against a
 write's own cost, a WAL fsync of about 0.7 ms on this host's NVMe, the
-median wait is negligible. The p99 of 1.3 ms under a fully busy pool is
-not.
+median wait is negligible. The p99 of about 1.1 ms under a fully busy pool
+is not.
 
 **Not measured:**
 - whole puts on a real disk;
-- repeated runs (each figure here is from one run);
+- repeated runs of the batch-size sweep (each of its figures is from one
+  run; the 1,024 and 128 runs, two each, agreed within about 10%);
 - inserts of new keys, which also grow the map; past 70% full, an insert
   doubles the slot table under the write lock, and every search's checks
   wait for that.
 
-**Options, not built:**
-- Check 16 to 128 entries per hold instead of 1,024 (`CHECK_BATCH`). This
-  keeps the search cost of 1,024 and cuts the waits at light load about
-  tenfold. It does not remove the tail under a fully busy pool.
-- Make the row map readable without a lock:
-  - reserve each mapping's address space once, so growing it never moves
-    it;
-  - keep a replaced slot table alive until the readers that started before
-    the swap have left;
-  - write each slot's id last, as an atomic store with release ordering.
+**Not built: a row map read without a lock.** Only this removes the tail
+under a fully busy pool. It needs three changes to the row map:
 
-  This removes the wait entirely, at the cost of a sizeable change to
-  `field_index`.
+- reserve each mapping's address space once, so growing it never moves it;
+- keep a replaced slot table alive until the readers that started before
+  the swap have left;
+- write each slot's id last, as an atomic store with release ordering.
+
+That is a sizeable change to `field_index`, for a wait that only writes to
+a store under heavy filtered-search load pay.
 
 ### 4a. The code reads: not built
 
@@ -1138,10 +1175,11 @@ them.
 6. **Wave sizing.** A quarter of headroom over the estimate, and each wave at
    least half of everything read so far (built), or other factors? The
    sweep's wave counts can settle this.
-7. **Entries per hold of the row map's lock.** 1,024 (built), or 16 to 128,
-   which cut a write's wait about tenfold at light search load for no
-   measured search cost (4c)? Neither removes a tail near 1 ms under a fully
-   busy pool; only a row map read without a lock would.
+7. **Entries per hold of the row map's lock.** Decided: 128 (built), in
+   tasks cut at the floor's size, which cuts a write's tail wait three- to
+   fourfold at light search load for no measured search cost (4c). A tail
+   near 1 ms under a fully busy pool remains; only a row map read without a
+   lock would remove it.
 
 ## Prior art
 
