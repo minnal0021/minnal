@@ -188,6 +188,55 @@ pub struct SearchSpec {
     /// Results returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
+    /// Whether a search may read past `max_probes` to find enough candidates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_strategy: Option<ProbeStrategy>,
+    /// The most postings an adaptive search reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_ceiling: Option<u32>,
+}
+
+/// How far a search reads (`Filtered-Search-Design.md` → Part 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProbeStrategy {
+    /// Read the `max_probes` nearest postings and stop.
+    Fixed,
+    /// Read the `max_probes` nearest postings, then keep reading, nearest
+    /// first, until Pass 1 has `first_pass_top_k` documents (matching ones,
+    /// with a predicate) or has read `probe_ceiling` postings.
+    Adaptive,
+}
+
+impl ProbeStrategy {
+    /// The strategy named `name` (`"fixed"` or `"adaptive"`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "fixed" => Some(Self::Fixed),
+            "adaptive" => Some(Self::Adaptive),
+            _ => None,
+        }
+    }
+
+    /// The strategy's name, as the schema and the config file write it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
+impl Default for ProbeStrategy {
+    fn default() -> Self {
+        Self::from_name(defaults::semantic_search::search_defaults::PROBE_STRATEGY).expect("the default probe strategy is a valid name")
+    }
+}
+
+impl std::fmt::Display for ProbeStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// How a namespace's partition is maintained: the split and merge limits, the
@@ -395,6 +444,10 @@ pub struct SearchSettings {
     pub first_pass_top_k: u32,
     /// Results returned.
     pub top_k: u32,
+    /// Whether a search may read past `max_probes`.
+    pub probe_strategy: ProbeStrategy,
+    /// The most postings an adaptive search reads; at least `max_probes`.
+    pub probe_ceiling: u32,
 }
 
 impl Default for SearchSettings {
@@ -404,6 +457,8 @@ impl Default for SearchSettings {
             max_probes: defaults::semantic_search::search_defaults::MAX_PROBES,
             first_pass_top_k: defaults::semantic_search::search_defaults::FIRST_PASS_TOP_K,
             top_k: defaults::semantic_search::search_defaults::TOP_K,
+            probe_strategy: ProbeStrategy::default(),
+            probe_ceiling: defaults::semantic_search::search_defaults::PROBE_CEILING,
         }
     }
 }
@@ -501,7 +556,8 @@ fn check_bits(pass1: u8, pass2: u8) -> Result<(), VectorSettingsError> {
 }
 
 impl SearchSettings {
-    /// Check every range, `min_probes ≤ max_probes` and `top_k ≤ first_pass_top_k`.
+    /// Check every range, `min_probes ≤ max_probes ≤ probe_ceiling` and
+    /// `top_k ≤ first_pass_top_k`.
     pub fn validate(&self) -> Result<(), VectorSettingsError> {
         // max first: an omitted min_probes is derived from it (see `resolve`).
         check_range("search.max_probes", self.max_probes, 1, MAX_PROBES)?;
@@ -523,6 +579,13 @@ impl SearchSettings {
                 ),
             ));
         }
+        check_range("search.probe_ceiling", self.probe_ceiling, 1, MAX_PROBES)?;
+        if self.probe_ceiling < self.max_probes {
+            return Err(invalid(
+                "search.probe_ceiling",
+                format!("must be at least max_probes ({}), got {}", self.max_probes, self.probe_ceiling),
+            ));
+        }
         Ok(())
     }
 }
@@ -530,12 +593,18 @@ impl SearchSettings {
 impl SearchSpec {
     /// Apply these values over `base` (unset fields keep `base`'s) and validate
     /// the result. Used for `UpdateVectorSearch` and for per-request overrides.
+    ///
+    /// An omitted `probe_ceiling` is raised to a `max_probes` set above it, so
+    /// raising `max_probes` alone never makes a request invalid.
     pub fn apply(&self, base: SearchSettings) -> Result<SearchSettings, VectorSettingsError> {
+        let max_probes = self.max_probes.unwrap_or(base.max_probes);
         let s = SearchSettings {
             min_probes: self.min_probes.unwrap_or(base.min_probes),
-            max_probes: self.max_probes.unwrap_or(base.max_probes),
+            max_probes,
             first_pass_top_k: self.first_pass_top_k.unwrap_or(base.first_pass_top_k),
             top_k: self.top_k.unwrap_or(base.top_k),
+            probe_strategy: self.probe_strategy.unwrap_or(base.probe_strategy),
+            probe_ceiling: self.probe_ceiling.unwrap_or(base.probe_ceiling.max(max_probes)),
         };
         s.validate()?;
         Ok(s)
@@ -564,7 +633,8 @@ impl VectorIndexSpec {
         // result count or probe bound is held to its partner field (window 1
         // alone is window 1 slide 1; a cut of 50 alone returns at most 50;
         // max_probes 4 alone probes at least 1, min_probes 2000 alone at most
-        // 2000). Values the caller gives are checked as given.
+        // 2000; the probe ceiling is at least max_probes). Values the caller
+        // gives are checked as given.
         let window_size = chunking.window_size.unwrap_or(defaults::schema_vector_index::WINDOW_SIZE);
         let first_pass_top_k = search.first_pass_top_k.unwrap_or(d.first_pass_top_k);
         let (min_probes, max_probes) = match (search.min_probes, search.max_probes) {
@@ -592,6 +662,8 @@ impl VectorIndexSpec {
                 max_probes,
                 first_pass_top_k,
                 top_k: search.top_k.unwrap_or(d.top_k.min(first_pass_top_k)),
+                probe_strategy: search.probe_strategy.unwrap_or(d.probe_strategy),
+                probe_ceiling: search.probe_ceiling.unwrap_or(d.probe_ceiling.max(max_probes)),
             },
             maintenance: self.maintenance.unwrap_or_default().apply(defaults.maintenance)?,
         };
@@ -683,6 +755,8 @@ impl VectorIndexSettings {
                 max_probes: Some(self.search.max_probes),
                 first_pass_top_k: Some(self.search.first_pass_top_k),
                 top_k: Some(self.search.top_k),
+                probe_strategy: Some(self.search.probe_strategy),
+                probe_ceiling: Some(self.search.probe_ceiling),
             }),
             maintenance: Some(MaintenanceSpec {
                 target_posting_size: Some(self.maintenance.target_posting_size),
@@ -817,6 +891,8 @@ mod tests {
                 max_probes: 256,
                 first_pass_top_k: 1000,
                 top_k: 100,
+                probe_strategy: ProbeStrategy::Adaptive,
+                probe_ceiling: 4096,
             }
         );
     }
@@ -1012,6 +1088,53 @@ mod tests {
         for field in ["n_probes", "probe_budget_entries", "probe_budget_fraction", "probe_budget_floor"] {
             assert!(serde_json::from_str::<VectorIndexSpec>(&format!(r#"{{"search":{{"{field}":64}}}}"#)).is_err());
         }
+    }
+
+    /// The strategy is adaptive by default and names parse both ways; the
+    /// ceiling lies in [1, MAX_PROBES] and is at least `max_probes`, and one
+    /// left out is raised to a `max_probes` above it, never made an error.
+    #[test]
+    fn probe_strategy_and_ceiling_rules() {
+        let search = |json: &str| spec(&format!(r#"{{"search":{json}}}"#)).resolve().map(|s| s.search);
+        let d = search("{}").unwrap();
+        assert_eq!((d.probe_strategy, d.probe_ceiling), (ProbeStrategy::Adaptive, 4096));
+        assert_eq!(search(r#"{"probe_strategy":"fixed"}"#).unwrap().probe_strategy, ProbeStrategy::Fixed);
+        assert!(serde_json::from_str::<VectorIndexSpec>(r#"{"search":{"probe_strategy":"wide"}}"#).is_err());
+        for s in [ProbeStrategy::Fixed, ProbeStrategy::Adaptive] {
+            assert_eq!(ProbeStrategy::from_name(s.name()), Some(s));
+        }
+        assert_eq!(err_field(spec(r#"{"search":{"probe_ceiling":0}}"#).resolve()), "search.probe_ceiling");
+        assert_eq!(
+            err_field(spec(&format!(r#"{{"search":{{"probe_ceiling":{}}}}}"#, MAX_PROBES + 1)).resolve()),
+            "search.probe_ceiling"
+        );
+        assert_eq!(
+            err_field(spec(r#"{"search":{"max_probes":64,"probe_ceiling":32}}"#).resolve()),
+            "search.probe_ceiling"
+        );
+        assert_eq!(search(r#"{"max_probes":64,"probe_ceiling":64}"#).unwrap().probe_ceiling, 64);
+        // An override of the ceiling alone is checked against max_probes in effect.
+        let base = SearchSettings::default();
+        let over = |max_probes, probe_ceiling| {
+            SearchSpec {
+                max_probes,
+                probe_ceiling,
+                ..Default::default()
+            }
+            .apply(base)
+        };
+        assert!(over(None, Some(100)).is_err(), "below the default max_probes of 256");
+        assert_eq!(over(Some(64), Some(100)).unwrap().probe_ceiling, 100);
+        // A namespace whose ceiling is below a requested max_probes takes the
+        // request's max_probes as its ceiling.
+        let low = SearchSettings { probe_ceiling: 300, ..base };
+        let raised = SearchSpec {
+            max_probes: Some(1000),
+            ..Default::default()
+        }
+        .apply(low)
+        .unwrap();
+        assert_eq!(raised.probe_ceiling, 1000);
     }
 
     #[test]

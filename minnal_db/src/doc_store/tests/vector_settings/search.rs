@@ -3,6 +3,7 @@
 
 use super::support::*;
 use super::*;
+use crate::doc_store::schema::vector_settings::ProbeStrategy;
 use crate::semantic_search::chunk_document;
 use crate::semantic_search::service::MAX_TRACE_TOP_K;
 
@@ -472,8 +473,9 @@ async fn a_filtered_search_returns_exactly_the_matching_documents() {
 /// reading one posting. With fewer matches than `first_pass_top_k` the search
 /// scores every match (the exact path) and finds them all, wherever they are
 /// filed. With more, it searches the index, skipping non-matches before
-/// scoring them (the inline path): it returns only matches, and at most what
-/// the postings it read held.
+/// scoring them (the inline path): it returns only matches; an adaptive probe
+/// reads on until it has `first_pass_top_k` of them, and a fixed one returns
+/// at most what its one posting held. Each page says which path it took.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_selective_predicate_finds_every_match_whatever_postings_are_read() {
     let (url, _seen) = spawn_text_service();
@@ -520,6 +522,9 @@ async fn a_selective_predicate_finds_every_match_whatever_postings_are_read() {
         .unwrap();
     assert_eq!(ids(&exact), matches, "the exact path finds every match");
     assert!(exact.results.windows(2).all(|w| w[0].dot_product >= w[1].dot_product), "best first");
+    let report = exact.search.unwrap();
+    assert_eq!(report.probe, None, "the exact path reads no posting");
+    assert_eq!(report.filter, Some(crate::doc_store::FilterReport { exact: true, matches: 5 }));
 
     let inline = SearchSpec {
         first_pass_top_k: Some(4),
@@ -530,8 +535,25 @@ async fn a_selective_predicate_finds_every_match_whatever_postings_are_read() {
         .search_semantic_filtered("g", "Doc one", "tag = 'a'", &inline, Pagination::new(1, 100))
         .await
         .unwrap();
+    assert_eq!(page.results.len(), 4, "an adaptive probe reads on until it has four matches");
+    assert!(ids(&page).iter().all(|id| matches.contains(id)), "the inline path returns only matches");
+    let report = page.search.unwrap();
+    assert_eq!(report.filter, Some(crate::doc_store::FilterReport { exact: false, matches: 5 }));
+    let probe = report.probe.unwrap();
+    assert!(probe.adaptive && probe.complete && probe.candidates >= 4, "{probe:?}");
+
+    let fixed = SearchSpec {
+        probe_strategy: Some(ProbeStrategy::Fixed),
+        ..inline
+    };
+    let page = store
+        .search_semantic_filtered("g", "Doc one", "tag = 'a'", &fixed, Pagination::new(1, 100))
+        .await
+        .unwrap();
     assert!(page.results.len() <= 4);
     assert!(ids(&page).iter().all(|id| matches.contains(id)), "the inline path returns only matches");
+    let probe = page.search.unwrap().probe.unwrap();
+    assert_eq!((probe.adaptive, probe.postings_read, probe.waves), (false, 1, 1));
 
     let none = store
         .search_semantic_filtered("g", "Doc one", "tag = 'zzz'", &SearchSpec::default(), Pagination::new(1, 100))

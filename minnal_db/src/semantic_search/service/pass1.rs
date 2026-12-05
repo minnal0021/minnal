@@ -50,6 +50,11 @@ pub(super) struct ScannedDocs {
 }
 
 impl ScannedDocs {
+    /// Each document's `n_query` maxima, in `entries`' order.
+    pub(super) fn per_doc_maxes(&self) -> std::slice::Chunks<'_, f32> {
+        self.maxes.chunks(self.n_query.max(1))
+    }
+
     /// Each document as (its entry's position in the scan, `S(q, d)`).
     pub(super) fn scores(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
         self.entries

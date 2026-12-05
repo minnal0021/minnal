@@ -208,7 +208,7 @@ A third namespace, `{ns}_sparse_vector_meta`, records which postings hold each d
 
 **Pass 1 — Sparse (chunk codes):**
 1. The query text is embedded **once, whole** (or fetched from the `system_qemb_cache` TTL namespace; TTL configurable via `query_embedding_cache_ttl_secs`, default 1 day). Queries are not chunked — this one vector is used by both passes.
-2. The `max_probes` postings nearest the query vector by Euclidean distance are chosen (every posting, when the namespace has fewer).
+2. The `max_probes` postings nearest the query vector by Euclidean distance are chosen (every posting, when the namespace has fewer). Under the store's default `probe_strategy`, `adaptive`, a search whose nearest postings hold fewer than `first_pass_top_k` documents (or, with a predicate, matching documents) reads the next-nearest in further rounds until it has that many, up to `probe_ceiling` postings (default 4,096).
 3. All chunk-code entries for the probed postings are scanned from `{ns}_sparse_vector`.
 4. An optional attribute-predicate filter is applied per candidate (only in this pass) — non-matching documents are excluded.
 5. Candidates are scored with **ColBERT MaxSim** (see [Acknowledgements](#colbertv2)), which for the single query vector is each document's best-matching chunk: `max_j ⟨q, d_j⟩` across all probed postings.

@@ -202,7 +202,7 @@ impl SemanticSearchContext {
         if end_rank > active {
             return invalid(format!("end ({end_rank}) is past the namespace's {active} postings"));
         }
-        let results = service::search(
+        let searched = service::search_with_report(
             &config,
             namespace,
             &*partition,
@@ -213,8 +213,9 @@ impl SemanticSearchContext {
             None,
         )
         .await?;
+        let results = searched.results;
         let baseline = SearchBaseline {
-            n_probes: config.probe.per_query().min(active),
+            n_probes: searched.probe.postings_read,
             top_k: config.top_k_results,
             first_pass_top_k: config.first_pass_sparse_search_top_k,
             results: results.len(),

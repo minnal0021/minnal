@@ -1,8 +1,10 @@
 # Filtered semantic search: exact scoring, a planner, and an adaptive probe
 
-Status: Part 1, the exact path, is built. A search takes it when its
-predicate matches at most `first_pass_top_k` documents. Parts 2 to 5 are
-proposals, and their open questions are listed under *Decisions*.
+Status: Parts 1 and 2 are built. A filtered search takes the exact path when
+its predicate matches at most `first_pass_top_k` documents, and every search,
+filtered or not, reads the index with the adaptive probe unless its store sets
+`probe_strategy` to `fixed`. Parts 3 to 5 are proposals, and their open
+questions are listed under *Decisions*.
 
 A filtered semantic search answers a question like "documents about mortgage
 refinancing whose `region` is `EU`". It has two halves. The **predicate**
@@ -21,7 +23,7 @@ parts:
 
 1. **The exact path** (built): when the predicate matches few documents,
    score every one of them and skip the vector index.
-2. **The adaptive probe**: when it matches many, keep reading the index until
+2. **The adaptive probe** (built): when it matches many, keep reading the index until
    enough matching documents have been found, instead of stopping at a fixed
    amount. The same mechanism also helps unfiltered searches that come up
    short.
@@ -182,12 +184,12 @@ have read 25,600 entries, about 2.6 ms, and found only about 128 of the 500.
 postings, so a split or a rebuild running at the same time cannot change what
 the exact path reads.
 
-## Part 2. The adaptive probe: read until the pool is full
+## Part 2. The adaptive probe: read until the pool is full (built)
 
 ### The idea
 
 Return to the predicate matching 3,000 documents. After reading 256 postings,
-the search has found 770 matches. It wants 1,000. Today it stops there.
+the search has found 770 matches. It wants 1,000. A fixed probe stops there.
 
 The adaptive probe keeps going. It has just learned something useful: in what
 it has read, about **3 entries in every 100 were matches**. To find the 230 it
@@ -195,8 +197,8 @@ still lacks, it needs about 7,700 more entries, roughly 77 more postings. So it
 reads the next-nearest postings, scores them the same way, and checks again.
 
 Each round of reading is a **wave**. The first wave is the 256 postings a
-search reads today, so a predicate whose matches are plentiful costs exactly
-what it costs now. Later waves happen only when the first wave came up short.
+fixed probe reads, so a predicate whose matches are plentiful costs exactly
+what a fixed probe costs. Later waves happen only when the first wave came up short.
 
 Three numbers drive it, all defined by the example:
 
@@ -221,13 +223,15 @@ takes the exact path, which Part 1 already handles.
 After each wave the search stops if any of these holds:
 
 - **It has enough:** `m` has reached `T`.
-- **There is nothing left to find:** `m` equals `|M|`, so every match has
-  been found. This is exact, because the field index counted the matches.
 - **It has hit the ceiling:** it has read `probe_ceiling` postings (default
   4,096, the largest `max_probes` allowed).
 - **It has read every posting.**
 
 Then Pass 1 keeps the best `T` documents it found and Pass 2 runs as usual.
+
+The search never needs to stop because it has found every match. A predicate
+reaches the inline search only when it matches more than `T` documents, so
+`m` reaches `T` before it could reach `|M|`.
 
 ### How big the next wave is
 
@@ -249,12 +253,12 @@ promised. Two rules keep this from dragging on:
 In the example, the estimate with headroom is about 97 postings, and half of
 what was read is 128, so wave 2 reads 128 postings. At 3 matches per 100
 entries they hold about 384 matches, bringing `m` to about 1,150. The search
-stops after 384 postings, having read half again as much as today, and
+stops after 384 postings, having read half again as much as a fixed probe, and
 Pass 2 ranks a full pool of 1,000.
 
-If a wave finds no matches at all, its rate is zero and gives no estimate.
-The search then uses the store-wide rate, `|M|` divided by the store's
-entries, which assumes the matches are spread evenly.
+If no wave has found a match yet, there is no rate to estimate from. The next
+wave is then half of everything read so far, the least any wave reads, so the
+search keeps growing by half until it finds matches or reaches the ceiling.
 
 ### Why measure the rate instead of assuming it
 
@@ -306,7 +310,7 @@ document" in place of "every match":
    nearest postings, then keeps adding postings until their entries reach
    1,000. In the long-document store that is about 330 postings. In the
    example store, and on FiQA and `musics_200k` at the default settings, it is
-   exactly the 256 read today.
+   exactly the 256 a fixed probe reads.
 3. **A later wave is needed only when documents repeat.** A document with
    entries in several of the postings read counts once, so the documents
    found can fall short of the entries read. The next wave is sized from the
@@ -329,9 +333,9 @@ searches is measured (*How it is judged*), and a store can turn it off.
 Whether a search may widen is a store setting, `probe_strategy`, kept in the
 schema's `vector_index.search` beside `max_probes`:
 
-- **`adaptive`** (the proposed default) reads wave 1 and widens until it has
+- **`adaptive`** (the default) reads wave 1 and widens until it has
   `T` candidates, up to `probe_ceiling` postings.
-- **`fixed`** reads the `max_probes` nearest postings and stops, as today. A
+- **`fixed`** reads the `max_probes` nearest postings and stops. A
   query's cost is bounded by `max_probes`, and a short pool is reported but
   not repaired.
 
@@ -341,7 +345,7 @@ changes no stored data, so it can be changed at any time, and a request can
 override it. `probe_ceiling` sits beside it and must be at least
 `max_probes`.
 
-`adaptive` is the proposed default because it costs nothing where wave 1
+`adaptive` is the default because it costs nothing where wave 1
 already finds enough, as it does for every unfiltered search on FiQA and
 `musics_200k` at the default settings. A store then gets a full pool
 when it needs one, without tuning.
@@ -354,16 +358,18 @@ search read and whether it found enough:
 | Field | Meaning |
 |---|---|
 | `strategy` | `fixed` or `adaptive`, as resolved for this request |
-| `postings_read` | postings read (0 on the exact path) |
-| `waves` | waves read (0 on the exact path) |
+| `postings_read` | postings read |
+| `entries_read` | entries those postings held |
+| `waves` | waves read: 1 when the nearest `max_probes` postings were enough |
 | `candidates` | documents Pass 1 found; with a predicate, matching ones |
 | `complete` | `false` when the search stopped short of `T` candidates while unread postings could hold more |
 
-A filtered search's response also has a `filter` object:
+The exact path reads no posting, so its `probe` is `null`. A filtered
+search's response also has a `filter` object:
 
 | Field | Meaning |
 |---|---|
-| `strategy` | `exact`, `inline`, or `inline_then_exact` (Part 3) |
+| `strategy` | `exact` or `inline` (Part 3 would add `inline_then_exact`) |
 | `matches` | `\|M\|`, from the field index |
 
 `complete: false` means Pass 2 ranked a short pool. The results themselves
@@ -486,7 +492,7 @@ A request can force a strategy with `filter_strategy`: `auto` (the default),
 `exact` or `inline`. This serves evaluation, comparing the two on a real
 query, and gives a way out if the model misjudges a workload. A request can
 also override the store's `probe_strategy` and `probe_ceiling`. `inline` with
-`probe_strategy: fixed` reproduces today's inline search exactly.
+`probe_strategy: fixed` reproduces the inline search of a fixed probe exactly.
 
 ## Part 4. A cheaper inline check (if measurement calls for it)
 
@@ -516,7 +522,7 @@ rejection is moderate.
 
 A predicate that matches most of the store passes almost every check, but
 each check still costs a row-map lookup under a read lock, for every entry,
-on every scoring thread. Today the lock is taken once per entry. There are two
+on every scoring thread. The lock is taken once per entry. There are two
 fixes:
 
 1. **Take the read lock once per scoring task**, not once per entry. Nothing
@@ -606,24 +612,30 @@ under `semantic_search/service/`:
 
 - **`exact.rs`** (built): the exact path, scoring through `pass2.rs`, which
   Pass 2 shares.
-- **`probe_waves.rs`**: sizing wave 1, the later waves and the stopping
-  rules, for filtered and unfiltered searches alike.
+- **`probe_waves.rs`** (built): sizing wave 1, the later waves and the
+  stopping rules, for filtered and unfiltered searches alike (`Waves`), and
+  the documents the waves found (`Found`).
+- **`pass1.rs`** (built): scoring one wave's entries, which every wave shares.
 - **`filtered.rs`**: the planner and the switch to the exact path.
 
-`search()` gains a way to score a wave into the per-document scores of
-earlier waves, and every search, filtered or not, runs through the waves.
-Under `fixed`, or when wave 1 is enough, it reads exactly one.
+`search_with_report` runs every search, filtered or not, through the waves
+and returns its `ProbeReport` beside the results; `search` is the same search
+without the report. Under `fixed`, or when wave 1 is enough, it reads one wave
+and scores its documents in the scan's own buffers. Only from a second wave on
+are documents merged by id, keeping each one's best chunk.
 
-The doc store passes the filter and `|M|` down. The filter becomes a small
-trait (check a key, count the matches, list their keys) that `RowFilter`
-implements in `db`, so `semantic_search` never sees the row map.
+For the planner, the doc store would pass the filter and `|M|` down. The
+filter would become a small trait (check a key, count the matches, list their
+keys) that `RowFilter` implements in `db`, so `semantic_search` never sees the
+row map.
 
-Two new search settings go into each store's `vector_index.search`, with
+The two search settings are in each store's `vector_index.search`, with
 defaults in `defaults.rs` and the usual config-file mapping, sample entry and
 config report row: `probe_strategy` (`fixed` or `adaptive`) and
 `probe_ceiling`. Like `max_probes`, they are copied into a store's schema when
 it enables semantic search, so the server's
-`[semantic_search.search_defaults]` sets them for new stores only.
+`[semantic_search.search_defaults]` sets them for new stores only. A request
+can override both.
 
 ## How it is judged
 
@@ -633,15 +645,19 @@ it enables semantic search, so the server's
    checks that it returns exactly the matches in `u64` and `str` stores.
    Another checks that it finds every match while a search reading one
    posting does not.
-2. **Waves stop as specified.** A unit test checks each stopping rule on a
-   small store with known matches. Another checks the switch to the exact
-   path, with a predicate whose matches lie far from the query.
+2. **Waves stop as specified** (built). Unit tests check how wave 1 is
+   sized, how later waves are sized, and each stopping rule. Search tests
+   check that an adaptive search returns exactly what a fixed search of the
+   postings it read returns, which fails if documents met in several waves
+   lose their best chunk, and that a filtered search reads on until it has
+   its target, or reads everything and returns what the exact path returns.
+   The switch to the exact path belongs to Part 3, with its own test.
 3. **A selectivity sweep on FiQA**, with gemma and qwen. Every document gets a
    synthetic field in two forms: *independent* (a hash of the id) and
    *topic-linked* (the document's cluster under a k-means of its
    embeddings). Predicates select 0.1%, 0.3%, 1%, 3%, 10%, 30% and 70% of the
    documents. The BEIR test queries are run against matching and opposing
-   topics. For each strategy, for `auto`, and for today's inline search, the
+   topics. For each strategy, for `auto`, and for the inline search with a fixed probe, the
    sweep records:
    - recall@10 and recall@100 against the exact filtered ranking;
    - nDCG@10, @20, @30, @40, @50 and @100, where the judged documents fall
@@ -670,31 +686,34 @@ it enables semantic search, so the server's
    path. It confirms how short the pool runs and gives the cost constants.
    Then the planner, choosing exact or inline without waves.
 3. Part 2: the waves, the stopping rules, the `probe_strategy` and
-   `probe_ceiling` settings, the switch to the exact path, and the response's
-   `probe` and `filter` objects. The unfiltered form can land first, since it
-   needs no planner.
+   `probe_ceiling` settings, and the response's `probe` and `filter` objects.
+   Built. The switch to the exact path mid-search comes with the planner.
 4. Part 4a or 4b, if the sweep shows the cost per entry matters.
 5. Part 5, only if the sweep shows inline searches reading many postings that
    hold no match.
 
 ## Decisions
 
+Part 2 is built with the proposed answer to questions 1, 2, 3 and 6, and the
+user chose question 5's: `adaptive` is the default. The measurements under
+*Measured* can still revisit them.
+
 1. **The target.** Widen until `first_pass_top_k` candidates are found
-   (proposed: the pool the store's settings ask for), or only until `top_k`
+   (built: the pool the store's settings ask for), or only until `top_k`
    (cheaper, with a smaller pool for Pass 2 to rank)? The answer applies to
    filtered and unfiltered searches alike.
-2. **The ceiling's default.** 4,096 postings (proposed: the largest
+2. **The ceiling's default.** 4,096 postings (built: the largest
    `max_probes` allowed), or a multiple of `max_probes`?
 3. **Reporting a short pool.** Only `probe.complete: false` in the response
-   (proposed), or also a warning log or header, as `degraded_fields` has?
+   (built), or also a warning log or header, as `degraded_fields` has?
 4. **Lazy document checks (4b, second fix).** They keep the filter ahead of
    the candidate cut but move it after scoring. Is that within the pre-filter
    constraint?
-5. **The default probe strategy.** `adaptive` (proposed: free where the
-   nearest postings already hold enough, a full pool where they do not), or
-   `fixed` (today's bounded cost, with widening turned on per store)?
+5. **The default probe strategy.** Decided: `adaptive` (free where the
+   nearest postings already hold enough, a full pool where they do not).
+   `fixed` bounds a search's cost by `max_probes` and is set per store.
 6. **Wave sizing.** A quarter of headroom over the estimate, and each wave at
-   least half of everything read so far (proposed), or other factors? The
+   least half of everything read so far (built), or other factors? The
    sweep's wave counts can settle this.
 
 ## Prior art

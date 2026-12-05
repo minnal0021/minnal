@@ -8,11 +8,14 @@ pub(crate) mod embedding_service;
 mod exact;
 mod pass1;
 mod pass2;
+mod probe_waves;
 
 pub use exact::search_exact;
 
 use pass1::{Pass1Entry, Pass1Scorer};
 use pass2::{DenseScorer, TopK};
+pub use probe_waves::ProbeReport;
+use probe_waves::{Found, Waves};
 
 pub use crate::semantic_search::index::vector_index::QuantisationStyle;
 
@@ -22,7 +25,7 @@ use log::{debug, info, warn};
 
 use rayon::prelude::*;
 
-use crate::semantic_search::cluster::{IvfLayout, ProbeSettings, select_probes};
+use crate::semantic_search::cluster::{IvfLayout, ProbeSettings};
 use crate::semantic_search::index::vector_index::{QueryResult, VectorIndex, VectorKvStore};
 use crate::semantic_search::quantisation::rabitq;
 use std::collections::HashMap;
@@ -68,10 +71,19 @@ static SCORING_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 pub use embedding_service::{EmbeddingError, EmbeddingTarget};
 
 /// The default probe settings, from
-/// [`defaults::semantic_search::search_defaults`](crate::defaults::semantic_search::search_defaults).
-pub const DEFAULT_PROBE: ProbeSettings = ProbeSettings {
-    min_probes: crate::defaults::semantic_search::search_defaults::MIN_PROBES as usize,
-    max_probes: crate::defaults::semantic_search::search_defaults::MAX_PROBES as usize,
+/// [`defaults::semantic_search::search_defaults`](crate::defaults::semantic_search::search_defaults):
+/// adaptive up to `PROBE_CEILING` when `PROBE_STRATEGY` is `"adaptive"`.
+pub const DEFAULT_PROBE: ProbeSettings = {
+    use crate::defaults::semantic_search::search_defaults as d;
+    ProbeSettings {
+        min_probes: d::MIN_PROBES as usize,
+        max_probes: d::MAX_PROBES as usize,
+        ceiling: if matches!(d::PROBE_STRATEGY.as_bytes(), b"adaptive") {
+            Some(d::PROBE_CEILING as usize)
+        } else {
+            None
+        },
+    }
 };
 
 /// Configuration required to call the embedding service.
@@ -364,8 +376,8 @@ pub const MAX_TRACE_TOP_K: u32 = 10_000;
 /// results.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchBaseline {
-    /// Postings the search probed (the namespace's `max_probes`, or all of a
-    /// namespace with fewer).
+    /// Postings the search probed: the namespace's `max_probes` (all of a
+    /// namespace with fewer), or more when an adaptive probe read on.
     pub n_probes: usize,
     /// Results the search returns at most (the namespace's `top_k`, unless the
     /// trace asked for another).
@@ -538,6 +550,10 @@ where
 ///    `max_probes` nearest clusters (Euclidean distance; `config.probe`,
 ///    [`ProbeSettings`]).
 /// 2. Scan all SingleBit (document-chunk) entries in the union of those clusters in parallel.
+///    With an adaptive probe, while the clusters read hold fewer than
+///    `first_pass_sparse_search_top_k` documents (that pass `doc_filter`), read
+///    the next-nearest clusters in another wave, up to the probe's ceiling
+///    (`probe_waves`).
 /// 3. For each document `d` and each query vector `q_i`, estimate `max_j ⟨q_i, d_j⟩`
 ///    over all chunks `d_j` of `d` found in the probed clusters.
 /// 4. Aggregate via ColBERT MaxSim: `S(q, d) = Σ_i max_j ⟨q_i, d_j⟩`.
@@ -578,6 +594,8 @@ where
 /// # Top-k override
 ///
 /// `top_k` overrides `config.top_k_results` for this call only.
+///
+/// [`search_with_report`] is the same search, also reporting how far it read.
 #[allow(clippy::too_many_arguments)]
 pub async fn search<K, F, L>(
     config: &SemanticSearchConfig,
@@ -594,8 +612,48 @@ where
     F: Fn(&[u8]) -> bool + Sync,
     L: IvfLayout + ?Sized,
 {
+    let outcome = search_with_report(
+        config,
+        namespace,
+        layout,
+        query_sparse_embeddings,
+        query_dense_embedding,
+        kv_store,
+        doc_filter,
+        top_k,
+    )
+    .await?;
+    Ok(outcome.results)
+}
+
+/// A search's results and how far it read the index.
+#[derive(Debug, Clone, Default)]
+pub struct SearchOutcome {
+    /// The best `top_k` documents, best first.
+    pub results: Vec<QueryResult>,
+    /// Postings and waves read, and whether Pass 1 found enough documents.
+    pub probe: ProbeReport,
+}
+
+/// [`search`], also reporting how far it read the index ([`ProbeReport`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn search_with_report<K, F, L>(
+    config: &SemanticSearchConfig,
+    namespace: &str,
+    layout: &L,
+    query_sparse_embeddings: &[Vec<f32>],
+    query_dense_embedding: &[f32],
+    kv_store: &K,
+    doc_filter: Option<F>,
+    top_k: Option<usize>,
+) -> Result<SearchOutcome, crate::KVError>
+where
+    K: VectorKvStore,
+    F: Fn(&[u8]) -> bool + Sync,
+    L: IvfLayout + ?Sized,
+{
     if query_sparse_embeddings.is_empty() || query_dense_embedding.is_empty() {
-        return Ok(vec![]);
+        return Ok(SearchOutcome::default());
     }
 
     let top_k_limit = top_k.unwrap_or(config.top_k_results);
@@ -609,60 +667,55 @@ where
 
     // ── Pass 1: sparse chunk-code scan ───────────────────────────────────────
 
-    // Each Pass-1 query vector's nearest clusters (max_probes of them), then
-    // their union (in production there is one vector). The per-vector rankings
-    // are batched over a contiguous centroid matrix.
-    let (probe_clusters, planned_entries) = select_probes(layout, query_sparse_embeddings, &config.probe);
+    // The first wave: each Pass-1 query vector's nearest clusters (max_probes of
+    // them), then their union (in production there is one vector). Without a
+    // predicate, an adaptive probe adds clusters until their entries can hold
+    // the target of documents (`Waves::first`).
+    let target = config.first_pass_sparse_search_top_k;
+    let mut waves = Waves::new(layout, query_sparse_embeddings, config.probe, target);
+    let mut postings = waves.first(doc_filter.is_none());
+    debug!("ANN search: probing {} cluster(s) (sparse pass)", postings.len());
 
-    debug!(
-        "ANN search: probing {} cluster(s), about {planned_entries} entries (sparse pass)",
-        probe_clusters.len()
-    );
-
-    // Fetch all probed clusters in a single batch operation: one blocking task, which
-    // spawns one scoped thread per group of postings (as many groups as overlapping
-    // L1 buckets) and then one per value-log bucket.
-    let sparse_by_cluster = kv_store.scan_sparse_clusters_batch(&probe_clusters).await?;
-
-    // Everything from here to the dense fetch is CPU work, mostly on the rayon pool.
-    // No `.await` happens while a permit is held.
-    let pass1_permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
     let scorer = Pass1Scorer::new(config, namespace, layout, query_sparse_embeddings, rotated_sparse);
-    let wave = scorer.score(&sparse_by_cluster, doc_filter.as_ref());
+    let mut found = Found::Nothing;
+    loop {
+        // Fetch the wave's clusters in a single batch operation: one blocking task,
+        // which spawns one scoped thread per group of postings (as many groups as
+        // overlapping L1 buckets) and then one per value-log bucket.
+        let scan = kv_store.scan_sparse_clusters_batch(&postings).await?;
+        // Scoring is CPU work on the rayon pool. The permit is given back before
+        // the next wave's read: no `.await` happens while it is held.
+        let permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
+        let docs = scorer.score(&scan, doc_filter.as_ref());
+        waves.record(&postings, scan.len());
+        found = found.add(scan, docs);
+        drop(permit);
+        match waves.next(found.len()) {
+            Some(next) => {
+                debug!("ANN search: {} documents found, reading {} more cluster(s)", found.len(), next.len());
+                postings = next;
+            }
+            None => break,
+        }
+    }
 
     #[cfg(test)]
     test_hooks::note_estimator_centres(namespace, scorer.built());
 
-    // Each document as (its first entry, S(q, d)); its id is looked up only if it
-    // survives the cut below, not for every probed document.
-    let doc_id_of = |entry: u32| sparse_by_cluster.get(entry as usize).map_or(&[][..], |(_, doc_id, _)| doc_id);
-    let mut sparse_ranked: Vec<(u32, f32)> = wave.scores().collect();
+    let probe = waves.report(found.len());
+    // Keep the best first_pass_sparse_search_top_k candidates; the scanned
+    // entries are freed with `found` (a few large buffers, not two per entry).
+    let dense_doc_ids = found.into_best(target);
 
-    // Keep the top first_pass_sparse_search_top_k candidates. Pass 2 re-scores and
-    // heap-ranks them, so their order here is irrelevant: an O(n) partition is enough
-    // (a full sort of every probed document was ~4 ms on a 57k-doc corpus).
-    let first_pass_k = config.first_pass_sparse_search_top_k;
-    if sparse_ranked.len() > first_pass_k {
-        sparse_ranked.select_nth_unstable_by(first_pass_k, |a, b| b.1.total_cmp(&a.1));
-        sparse_ranked.truncate(first_pass_k);
-    }
+    debug!("ANN search: {} sparse candidates after pass 1", dense_doc_ids.len());
 
-    debug!("ANN search: {} sparse candidates after pass 1", sparse_ranked.len());
-
-    if sparse_ranked.is_empty() {
-        return Ok(vec![]);
+    if dense_doc_ids.is_empty() {
+        return Ok(SearchOutcome { results: vec![], probe });
     }
 
     // ── Pass 2: dense multi-bit re-ranking ───────────────────────────────────
 
     // Fetch all dense entries in one batch operation (single blocking task in production).
-    let dense_doc_ids: Vec<Vec<u8>> = sparse_ranked.iter().map(|&(entry, _)| doc_id_of(entry).to_vec()).collect();
-
-    // Pass 1 is done with the scanned entries. They sit in a few large buffers
-    // (`SparseScan`), so freeing them is a few frees, not two per entry.
-    drop(pass1_permit);
-    drop(sparse_by_cluster);
-
     let dense_raw = kv_store.get_dense_entries_batch(&dense_doc_ids).await?;
 
     debug!("ANN search: dense pass over {} candidates", dense_doc_ids.len());
@@ -679,7 +732,10 @@ where
 
     debug!("ANN search: returning top {} results", top.len());
 
-    Ok(top.into_results())
+    Ok(SearchOutcome {
+        results: top.into_results(),
+        probe,
+    })
 }
 
 /// Fixed payload sent to both embedding endpoints at startup to validate the

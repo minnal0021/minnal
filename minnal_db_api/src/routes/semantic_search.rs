@@ -20,8 +20,10 @@
 //! }
 //! ```
 //!
-//! Both also take optional `top_k`, `page_no` and `page_size` (`limit` is accepted
-//! as a query-parameter alias for `page_size`).
+//! Both also take optional `top_k`, `min_probes`, `max_probes`,
+//! `first_pass_top_k`, `probe_strategy` (`"adaptive"` or `"fixed"`),
+//! `probe_ceiling`, `page_no` and `page_size` (`limit` is accepted as a
+//! query-parameter alias for `page_size`).
 //!
 //! # Response
 //!
@@ -42,8 +44,27 @@
 //! }
 //! ```
 //!
-//! The filtered endpoint adds `degraded_fields`: the predicate's fields whose
-//! index is known to be missing updates (empty when the result is complete).
+//! Both add `probe`, how far the search read the index:
+//!
+//! ```json
+//! "probe": { "strategy": "adaptive", "postings_read": 384, "entries_read": 1460,
+//!            "waves": 2, "candidates": 1012, "complete": true }
+//! ```
+//!
+//! `postings_read` and `entries_read` count the postings (clusters) read and the
+//! entries they held (one document's chunks in one posting); `waves` is how many
+//! rounds of reading it took (1 when the nearest `max_probes` postings held
+//! enough); `candidates` is the documents Pass 1 found, of which it hands the
+//! best `first_pass_top_k` to Pass 2. `complete` is `false` when fewer than
+//! `first_pass_top_k` were found while unread postings could have held more:
+//! a `"fixed"` probe, or an adaptive one that reached `probe_ceiling`.
+//!
+//! The filtered endpoint also adds `degraded_fields`, the predicate's fields
+//! whose index is known to be missing updates (empty when the result is
+//! complete), and `filter`, how the predicate was applied:
+//! `{ "strategy": "exact", "matches": 12 }` when every match was scored (at
+//! most `first_pass_top_k` matches; `probe` is then `null`), `"inline"` when
+//! the predicate was checked on each chunk the indexed search read.
 //!
 //! `document` is the stored document. Candidates whose document has been deleted
 //! since indexing are dropped, so it is never `null`. `id` is rendered according
@@ -67,7 +88,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use minnal_db::doc_store::schema::vector_settings::SearchSpec;
+use minnal_db::doc_store::schema::vector_settings::{ProbeStrategy, SearchSpec};
 use minnal_db::{DocId, DocStoreError, Pagination};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -82,6 +103,8 @@ pub(crate) fn search_overrides(top_k: Option<Limit>, probe: ProbeOverrides, firs
         max_probes: probe.max_probes,
         first_pass_top_k,
         top_k: top_k.map(|l| l.get() as u32),
+        probe_strategy: probe.probe_strategy,
+        probe_ceiling: probe.probe_ceiling,
     }
 }
 
@@ -90,6 +113,8 @@ pub(crate) fn search_overrides(top_k: Option<Limit>, probe: ProbeOverrides, firs
 pub(crate) struct ProbeOverrides {
     pub min_probes: Option<u32>,
     pub max_probes: Option<u32>,
+    pub probe_strategy: Option<ProbeStrategy>,
+    pub probe_ceiling: Option<u32>,
 }
 
 // ── Request / response types ──────────────────────────────────────────────────
@@ -102,6 +127,8 @@ macro_rules! impl_probe_overrides {
                 ProbeOverrides {
                     min_probes: self.min_probes,
                     max_probes: self.max_probes,
+                    probe_strategy: self.probe_strategy,
+                    probe_ceiling: self.probe_ceiling,
                 }
             }
         }
@@ -143,6 +170,14 @@ pub struct SemanticSearchRequest {
     /// request only (`top_k` to 10,000). When `None`, the namespace's
     /// `search.first_pass_top_k` is used.
     pub first_pass_top_k: Option<u32>,
+    /// Override whether Pass 1 may read past `max_probes` (`"adaptive"`) or
+    /// stops there (`"fixed"`), for this request only. When `None`, the
+    /// namespace's `search.probe_strategy` is used.
+    pub probe_strategy: Option<ProbeStrategy>,
+    /// Override the most postings an adaptive search reads (at least
+    /// `max_probes`, at most 4096), for this request only. When `None`, the
+    /// namespace's `search.probe_ceiling` is used.
+    pub probe_ceiling: Option<u32>,
     #[serde(default)]
     pub page_size: Limit,
     #[serde(default = "default_page_no")]
@@ -173,6 +208,14 @@ pub struct SemanticSearchFilteredRequest {
     /// request only (`top_k` to 10,000). When `None`, the namespace's
     /// `search.first_pass_top_k` is used.
     pub first_pass_top_k: Option<u32>,
+    /// Override whether Pass 1 may read past `max_probes` (`"adaptive"`) or
+    /// stops there (`"fixed"`), for this request only. When `None`, the
+    /// namespace's `search.probe_strategy` is used.
+    pub probe_strategy: Option<ProbeStrategy>,
+    /// Override the most postings an adaptive search reads (at least
+    /// `max_probes`, at most 4096), for this request only. When `None`, the
+    /// namespace's `search.probe_ceiling` is used.
+    pub probe_ceiling: Option<u32>,
     #[serde(default)]
     pub page_size: Limit,
     #[serde(default = "default_page_no")]
@@ -223,6 +266,7 @@ pub async fn query(
         .map_err(|e| AppError::from(e).with_ns(&ns))?;
     let total = page.total;
     debug!(namespace = %ns, total = total, "semantic search complete");
+    let report = page.search.unwrap_or_default();
     let results = decode_results(page.results, key_type, &state, &ns).await?;
     Ok((
         StatusCode::OK,
@@ -231,6 +275,7 @@ pub async fn query(
             "page_no": pagination.page_no,
             "page_size": pagination.page_size,
             "total": total,
+            "probe": probe_json(report.probe),
         })),
     ))
 }
@@ -268,6 +313,7 @@ pub async fn query_filtered(
         warn!(namespace = %ns, fields = ?degraded_fields, "filtered semantic search used an incomplete index");
     }
     debug!(namespace = %ns, total = total, "filtered semantic search complete");
+    let report = page.search.unwrap_or_default();
     let results = decode_results(page.results, key_type, &state, &ns).await?;
     Ok((
         StatusCode::OK,
@@ -280,8 +326,29 @@ pub async fn query_filtered(
             // predicate index means candidates were filtered against a short
             // allow-list — the results may be missing documents.
             "degraded_fields": degraded_fields,
+            "probe": probe_json(report.probe),
+            "filter": report.filter.map(|f| serde_json::json!({
+                "strategy": if f.exact { "exact" } else { "inline" },
+                "matches": f.matches,
+            })),
         })),
     ))
+}
+
+/// A search's `probe` object: how far it read the index (`null` when it read
+/// no posting, as the exact path does not).
+pub(crate) fn probe_json(probe: Option<minnal_db::doc_store::ProbeReport>) -> serde_json::Value {
+    match probe {
+        None => serde_json::Value::Null,
+        Some(p) => serde_json::json!({
+            "strategy": if p.adaptive { "adaptive" } else { "fixed" },
+            "postings_read": p.postings_read,
+            "entries_read": p.entries_read,
+            "waves": p.waves,
+            "candidates": p.candidates,
+            "complete": p.complete,
+        }),
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

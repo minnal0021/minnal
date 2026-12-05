@@ -3,6 +3,27 @@
 //! the system-wide query-embedding cache they read through.
 
 use super::*;
+use crate::semantic_search::service::ProbeReport;
+
+/// How a semantic search answered, for its response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchReport {
+    /// How far the search read the index; `None` when it read no posting (the
+    /// exact path).
+    pub probe: Option<ProbeReport>,
+    /// With a predicate: the path taken and how many documents matched.
+    pub filter: Option<FilterReport>,
+}
+
+/// How a filtered search applied its predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterReport {
+    /// Every match scored (`true`), or the predicate checked on each chunk the
+    /// indexed search scanned (`false`).
+    pub exact: bool,
+    /// Documents the predicate matched.
+    pub matches: usize,
+}
 
 impl DocStore {
     /// The per-call config and partition for semantic namespace `namespace`
@@ -90,7 +111,7 @@ impl DocStore {
             // keys while this search may still be scanning by the routing before it.
             let _epoch = ns.partition.read_epoch().await;
             let partition = ns.partition.snapshot();
-            let all = crate::semantic_search::service::search(
+            let outcome = crate::semantic_search::service::search_with_report(
                 &ns.config,
                 namespace,
                 &*partition,
@@ -102,8 +123,11 @@ impl DocStore {
             )
             .await?;
 
-            debug!("semantic search namespace='{}' returned {} results", namespace, all.len());
-            Ok(Page::from_vec(all, pagination))
+            debug!("semantic search namespace='{}' returned {} results", namespace, outcome.results.len());
+            Ok(Page::from_vec(outcome.results, pagination).with_search_report(SearchReport {
+                probe: Some(outcome.probe),
+                filter: None,
+            }))
         })
         .await
     }
@@ -169,10 +193,17 @@ impl DocStore {
             // all, so every match is scored by Pass 2's estimator instead, with no
             // posting read (`Filtered-Search-Design.md` → Part 1). Whole-document
             // codes do not depend on the partition, so no routing epoch is taken.
-            if outcome.total <= ns.config.first_pass_sparse_search_top_k {
+            let matches = outcome.total;
+            if matches <= ns.config.first_pass_sparse_search_top_k {
+                let report = SearchReport {
+                    probe: None,
+                    filter: Some(FilterReport { exact: true, matches }),
+                };
                 let keys = self.db.matching_keys(schema_ns_id, filter).await?;
                 if keys.is_empty() {
-                    return Ok(Page::from_vec(Vec::new(), pagination).with_degraded_fields(degraded_fields));
+                    return Ok(Page::from_vec(Vec::new(), pagination)
+                        .with_degraded_fields(degraded_fields)
+                        .with_search_report(report));
                 }
                 let (query_dense, _) = ns.query_embeddings(&self.db, query_text).await?;
                 let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
@@ -181,7 +212,9 @@ impl DocStore {
                 let partition = ns.partition.snapshot();
                 let all =
                     crate::semantic_search::service::search_exact(&ns.config, namespace, &*partition, &query_dense, &db_store, keys, None).await?;
-                return Ok(Page::from_vec(all, pagination).with_degraded_fields(degraded_fields));
+                return Ok(Page::from_vec(all, pagination)
+                    .with_degraded_fields(degraded_fields)
+                    .with_search_report(report));
             }
 
             // Phase 2, inline: the ANN search, testing each scanned chunk's
@@ -197,7 +230,7 @@ impl DocStore {
             // keys while this search may still be scanning by the routing before it.
             let _epoch = ns.partition.read_epoch().await;
             let partition = ns.partition.snapshot();
-            let all = crate::semantic_search::service::search(
+            let searched = crate::semantic_search::service::search_with_report(
                 &ns.config,
                 namespace,
                 &*partition,
@@ -209,7 +242,12 @@ impl DocStore {
             )
             .await?;
 
-            Ok(Page::from_vec(all, pagination).with_degraded_fields(degraded_fields))
+            Ok(Page::from_vec(searched.results, pagination)
+                .with_degraded_fields(degraded_fields)
+                .with_search_report(SearchReport {
+                    probe: Some(searched.probe),
+                    filter: Some(FilterReport { exact: false, matches }),
+                }))
         })
         .await
     }

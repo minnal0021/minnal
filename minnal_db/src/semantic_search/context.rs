@@ -417,9 +417,14 @@ impl NamespaceSemantics {
 
 /// The probe settings a namespace's search settings describe.
 fn probe_settings(s: &SearchSettings) -> crate::semantic_search::ProbeSettings {
+    use crate::vector_index::vector_settings::ProbeStrategy;
     crate::semantic_search::ProbeSettings {
         min_probes: s.min_probes as usize,
         max_probes: s.max_probes as usize,
+        ceiling: match s.probe_strategy {
+            ProbeStrategy::Adaptive => Some(s.probe_ceiling as usize),
+            ProbeStrategy::Fixed => None,
+        },
     }
 }
 

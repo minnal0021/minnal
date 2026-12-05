@@ -58,6 +58,11 @@ pub trait IvfLayout: Sync {
     fn posting_entries(&self, _posting: u32) -> Option<u64> {
         None
     }
+    /// How many postings a search can read, when the layout knows: lets a
+    /// search tell whether it read them all.
+    fn posting_count(&self) -> Option<usize> {
+        None
+    }
     /// The vector `posting` is probed by, in the original space: its routing
     /// centroid. Defaults to its centre, which it is for an identity layout.
     fn routing_centroid(&self, posting: u32) -> Option<&[f32]> {
@@ -89,6 +94,9 @@ impl IvfLayout for ClusterIndex {
     }
     fn centre_ids(&self) -> Vec<u32> {
         self.clusters.keys().copied().collect()
+    }
+    fn posting_count(&self) -> Option<usize> {
+        Some(self.clusters.len())
     }
 }
 
@@ -123,6 +131,9 @@ impl<T: IvfLayout + Send + ?Sized> IvfLayout for std::sync::Arc<T> {
     fn posting_entries(&self, posting: u32) -> Option<u64> {
         (**self).posting_entries(posting)
     }
+    fn posting_count(&self) -> Option<usize> {
+        (**self).posting_count()
+    }
     fn routing_centroid(&self, posting: u32) -> Option<&[f32]> {
         (**self).routing_centroid(posting)
     }
@@ -134,20 +145,39 @@ impl<T: IvfLayout + Send + ?Sized> IvfLayout for std::sync::Arc<T> {
 /// posting when the namespace has fewer, and never fewer than `min_probes`
 /// (a floor for overrides that lower `max_probes`). Postings are kept between
 /// the merge and split limits, so the count bounds the cost of Pass 1.
+///
+/// With a `ceiling` the probe is **adaptive**: when those postings hold fewer
+/// than the search's target of documents (`first_pass_top_k`, matching ones
+/// with a predicate), the search reads on, nearest first, in waves, up to
+/// `ceiling` postings (`Filtered-Search-Design.md` → Part 2). Without one it
+/// is **fixed** and stops there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeSettings {
     /// Postings always probed per query vector (when the namespace has them).
     pub min_probes: usize,
-    /// Postings probed per query vector at most.
+    /// Postings probed per query vector, before any widening.
     pub max_probes: usize,
+    /// `Some(n)`: adaptive, reading at most `n` postings; `None`: fixed.
+    pub ceiling: Option<usize>,
 }
 
 impl ProbeSettings {
-    /// Exactly `n` postings per query vector.
+    /// Exactly `n` postings per query vector, never more.
     pub const fn fixed(n: usize) -> Self {
         Self {
             min_probes: n,
             max_probes: n,
+            ceiling: None,
+        }
+    }
+
+    /// `n` postings per query vector, widening up to `ceiling` when they hold
+    /// too few documents.
+    pub const fn adaptive(n: usize, ceiling: usize) -> Self {
+        Self {
+            min_probes: n,
+            max_probes: n,
+            ceiling: Some(ceiling),
         }
     }
 
@@ -216,6 +246,9 @@ impl<L: IvfLayout> IvfLayout for WithEntryCounts<L> {
     }
     fn posting_entries(&self, posting: u32) -> Option<u64> {
         self.entries.get(&posting).copied()
+    }
+    fn posting_count(&self) -> Option<usize> {
+        self.layout.posting_count()
     }
     fn routing_centroid(&self, posting: u32) -> Option<&[f32]> {
         self.layout.routing_centroid(posting)
@@ -797,6 +830,9 @@ impl IvfLayout for NamespaceIvf {
     fn route(&self, embedding: &[f32]) -> Option<u32> {
         IvfLayout::route(&self.routing, embedding)
     }
+    fn posting_count(&self) -> Option<usize> {
+        Some(self.postings())
+    }
     fn probe(&self, queries: &[Vec<f32>], n: usize) -> Vec<Vec<u32>> {
         self.probing.find_top_n_cluster_ids_batch(queries, n)
     }
@@ -1125,7 +1161,11 @@ mod tests {
     }
 
     fn probes(min_probes: usize, max_probes: usize) -> ProbeSettings {
-        ProbeSettings { min_probes, max_probes }
+        ProbeSettings {
+            min_probes,
+            max_probes,
+            ceiling: None,
+        }
     }
 
     #[test]

@@ -41,6 +41,8 @@
 //! counters after every batch. `MINNAL_BENCH_PASS1_BITS` (1 | 2 | 4) sets the
 //! namespace's Pass-1 code width; the report adds where maintenance placed the
 //! chunks (*Placement*), after growing and, with a rebuild, after it.
+//! `MINNAL_BENCH_ADAPTIVE=1` then compares fixed and adaptive probes on the
+//! same index, with and without a predicate ([`adaptive`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -63,6 +65,8 @@ use crate::semantic_search::service::{DEFAULT_PROBE, SemanticSearchConfig, index
 use crate::semantic_search::vector_kv::{DbVectorStore, dense_vectors_ns, sparse_vectors_meta_ns, sparse_vectors_ns, upsert_vectors};
 use crate::semantic_search::{IvfLayout, ProbeSettings, select_probes};
 use crate::{AsyncDb, DbConfig};
+
+mod adaptive;
 
 const NS: &str = "bench";
 /// Documents indexed concurrently (quantisation + upsert).
@@ -1023,6 +1027,19 @@ async fn eval_frozen() {
     let md = render(&result);
     std::fs::write(out_dir.join(format!("{stem}.md")), &md).unwrap();
     eprintln!("\n{md}\n  written to {}", out_dir.join(format!("{stem}.{{json,md}}")).display());
+    if env_or("MINNAL_BENCH_ADAPTIVE", "0") == "1" {
+        let sweep = adaptive::Sweep {
+            config: &config,
+            ivf: &ivf,
+            store: &store,
+            frozen: &frozen,
+            qrels: &qrels,
+            deleted: &deleted,
+        };
+        let md = sweep.run().await;
+        std::fs::write(out_dir.join(format!("{stem}.adaptive.md")), &md).unwrap();
+        eprintln!("\n{md}");
+    }
     db.shutdown().await.unwrap();
 }
 
