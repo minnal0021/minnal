@@ -6,10 +6,12 @@
 
 pub(crate) mod embedding_service;
 mod exact;
+mod pass1;
 mod pass2;
 
 pub use exact::search_exact;
 
+use pass1::{Pass1Entry, Pass1Scorer};
 use pass2::{DenseScorer, TopK};
 
 pub use crate::semantic_search::index::vector_index::QuantisationStyle;
@@ -21,7 +23,6 @@ use log::{debug, info, warn};
 use rayon::prelude::*;
 
 use crate::semantic_search::cluster::{IvfLayout, ProbeSettings, select_probes};
-use crate::semantic_search::index::distance_estimator::Pass1Estimator;
 use crate::semantic_search::index::vector_index::{QueryResult, VectorIndex, VectorKvStore};
 use crate::semantic_search::quantisation::rabitq;
 use std::collections::HashMap;
@@ -298,57 +299,6 @@ pub async fn embed_query(config: &SemanticSearchConfig, text: &str) -> Result<Qu
     })
 }
 
-/// Aggregate a document's per-query-token MaxSim maxima into its sparse score:
-/// `S(q, d) = Σ_i max_j ⟨q_i, d_j⟩` (true ColBERT MaxSim).
-///
-/// Observed per-token maxima are summed **as-is, including negative ones** — there
-/// is no ReLU clipping, so a document that anti-correlates with a query token is
-/// penalised rather than treated as neutral. A token never matched against any
-/// probed chunk arrives here as `f32::NEG_INFINITY` (its fold/reduce init) and is
-/// treated as `0` — *absence* is neutral, but an observed negative match is not.
-fn maxsim_score(per_query_maxes: &[f32]) -> f32 {
-    per_query_maxes.iter().map(|&m| if m == f32::NEG_INFINITY { 0.0 } else { m }).sum()
-}
-
-/// A Pass-1 entry's document id as a sort key, for grouping entries by document.
-///
-/// `head` is the id's first 16 bytes, big-endian and zero-padded. With `len` it
-/// orders and identifies any id of up to 16 bytes (every `u64`, `u128` and `uuid`
-/// key) as integers, in the ids' byte order; longer ids (`str` keys) compare
-/// their bytes only when the heads tie.
-#[derive(Clone, Copy, Default)]
-struct DocOrder {
-    head: u128,
-    len: u32,
-    /// The entry's position in the scan.
-    entry: u32,
-}
-
-impl DocOrder {
-    fn new(doc_id: &[u8], entry: usize) -> Self {
-        let mut head = [0u8; 16];
-        let n = doc_id.len().min(16);
-        head[..n].copy_from_slice(&doc_id[..n]);
-        Self {
-            head: u128::from_be_bytes(head),
-            len: doc_id.len() as u32,
-            entry: entry as u32,
-        }
-    }
-
-    /// Byte order of the two ids, reading their bytes (through `doc_id_of`) only
-    /// when both are longer than `head` and their heads tie.
-    fn cmp_by<'a>(&self, other: &Self, doc_id_of: impl Fn(u32) -> &'a [u8]) -> std::cmp::Ordering {
-        self.head.cmp(&other.head).then_with(|| {
-            if self.len > 16 && other.len > 16 {
-                doc_id_of(self.entry).cmp(doc_id_of(other.entry))
-            } else {
-                self.len.cmp(&other.len)
-            }
-        })
-    }
-}
-
 /// Render a document id (raw key bytes) as a lowercase hex string for log context.
 fn doc_id_hex(doc_id: &[u8]) -> String {
     use std::fmt::Write;
@@ -357,101 +307,6 @@ fn doc_id_hex(doc_id: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
     }
     s
-}
-
-/// One Pass-1 entry as the scan returns it: a document's chunk codes in one
-/// posting.
-struct Pass1Entry<'a> {
-    cluster_id: u32,
-    doc_id: &'a [u8],
-    raw_bytes: &'a [u8],
-}
-
-/// Score one Pass-1 entry's chunks into `row`: `row[i]` becomes
-/// `max(row[i], max_j ⟨q_i, d_j⟩)` over the entry's chunks `d_j`. Returns
-/// whether any chunk was scored. A corrupt entry, one of the wrong
-/// quantisation style, or a chunk naming a centre the layout lacks is skipped
-/// and counted. [`search`] and [`pass1_probe_trace`] both score through this,
-/// so the trace reports exactly what a search computes.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn score_pass1_entry<'e>(
-    namespace: &str,
-    entry: &Pass1Entry<'_>,
-    pass1_style: &QuantisationStyle,
-    dim: usize,
-    rotated_queries: &[Vec<f32>],
-    estimators_of: &impl Fn(u32) -> Option<&'e [Pass1Estimator]>,
-    words_buf: &mut Vec<u64>,
-    row: &mut [f32],
-) -> bool {
-    let Pass1Entry {
-        cluster_id,
-        doc_id,
-        raw_bytes,
-    } = *entry;
-    let vi_list = match VectorIndex::access_list(raw_bytes) {
-        Ok(list) => list,
-        Err(e) => {
-            // Corrupt sparse entry: skip it, but make it visible so a degraded
-            // index is distinguishable from "no semantic match".
-            crate::metrics::vector_corruption::record_sparse_corrupt_skipped(namespace);
-            warn!(
-                "skipping corrupt sparse vector entry: cluster_id={cluster_id} doc_id={} ({} bytes): {e}",
-                doc_id_hex(doc_id),
-                raw_bytes.len(),
-            );
-            return false;
-        }
-    };
-    if vi_list.is_empty() {
-        return false;
-    }
-    // The sparse namespace must hold only chunk codes of the namespace's
-    // Pass-1 width; any other entry would be scored over the wrong packed
-    // layout, yielding garbage. Reject the blob instead — a wrong style is
-    // a write-path bug or corruption, not data.
-    if let Some(bad) = vi_list.iter().map(|vi| vi.style()).find(|s| s != pass1_style) {
-        warn!(
-            "skipping sparse vector entry with wrong quantisation style: cluster_id={cluster_id} doc_id={} expected {pass1_style:?}, found {bad:?}",
-            doc_id_hex(doc_id),
-        );
-        return false;
-    }
-    // Per chunk: find its centre's estimators (a document's chunks in one
-    // posting almost always share a centre, so the last lookup is reused),
-    // copy its packed words once, then update every query token's running max.
-    let mut last: Option<(u32, Option<&[Pass1Estimator]>)> = None;
-    let mut scored_any = false;
-    for vi in vi_list.iter() {
-        let centre_id = vi.centre_id();
-        let estimators = match last {
-            Some((id, estimators)) if id == centre_id => estimators,
-            _ => {
-                let estimators = estimators_of(centre_id);
-                last = Some((centre_id, estimators));
-                estimators
-            }
-        };
-        let Some(estimators) = estimators else {
-            crate::metrics::vector_corruption::record_sparse_corrupt_skipped(namespace);
-            continue;
-        };
-        vi.copy_packed_into(words_buf);
-        if estimators.first().is_some_and(|e| words_buf.len() < e.packed_words(dim)) {
-            crate::metrics::vector_corruption::record_sparse_corrupt_skipped(namespace);
-            continue;
-        }
-        let (addition_factor, scaling_factor) = (vi.addition_factor(), vi.scaling_factor());
-        for ((q, estimator), row_max) in rotated_queries.iter().zip(estimators).zip(row.iter_mut()) {
-            let score = estimator.estimate_from_parts(q, words_buf, addition_factor, scaling_factor);
-            if score > *row_max {
-                *row_max = score;
-            }
-        }
-        scored_any = true;
-    }
-    scored_any
 }
 
 /// A document and its Pass-1 score within one posting.
@@ -576,24 +431,11 @@ where
     let scan = kv_store.scan_sparse_clusters_batch(&order).await?;
 
     let permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
-    let pass1_bits = config.pass1_bits;
-    let pass1_style = QuantisationStyle::pass1(pass1_bits);
-    let rotated = [layout.rotate(query)];
-    let dim = rotated[0].len();
-    let query_sum = Pass1Estimator::query_sum(&rotated[0]);
-    let centre_estimators = CentreEstimators::new(layout);
-    let estimators_of = |centre_id: u32| -> Option<&[Pass1Estimator]> {
-        centre_estimators
-            .cell(centre_id)?
-            .get_or_init(|| {
-                let centre = layout.centre(centre_id)?;
-                Some(vec![Pass1Estimator::with_query_sum(pass1_bits, centre_id, query, centre, query_sum)])
-            })
-            .as_deref()
-    };
+    let rotated = vec![layout.rotate(query)];
+    let scorer = Pass1Scorer::new(config, namespace, layout, &queries, rotated.clone());
     let scores: Vec<Option<f32>> = (0..scan.len())
         .into_par_iter()
-        .with_min_len(MIN_ONE_BIT_ENTRIES_PER_TASK / pass1_bits)
+        .with_min_len(MIN_ONE_BIT_ENTRIES_PER_TASK / config.pass1_bits)
         .map_init(Vec::<u64>::new, |words_buf, i| {
             let (cluster_id, doc_id, raw_bytes) = scan.get(i)?;
             let entry = Pass1Entry {
@@ -602,7 +444,7 @@ where
                 raw_bytes,
             };
             let mut row = [f32::NEG_INFINITY];
-            score_pass1_entry(namespace, &entry, &pass1_style, dim, &rotated, &estimators_of, words_buf, &mut row).then_some(row[0])
+            scorer.score_entry(&entry, words_buf, &mut row).then_some(row[0])
         })
         .collect();
     drop(permit);
@@ -785,121 +627,16 @@ where
     // Everything from here to the dense fetch is CPU work, mostly on the rayon pool.
     // No `.await` happens while a permit is held.
     let pass1_permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
-
-    // Score using ColBERT MaxSim across all probed clusters — in parallel.
-    //
-    // For each document `d` we take, per query vector `q_i` (ColBERT's "query
-    // token"; one whole-query vector in production), the best estimated similarity
-    // over all chunks of `d` found in any probed cluster.  The final sparse score is
-    // the sum of those per-vector maxima:
-    //   S(q, d) = Σ_i  max_j ⟨q_i, d_j⟩
-    // where `i` ranges over query vectors and `j` over the document's probed chunks.
-    // Query vectors for which no chunk of `d` falls in a probed cluster contribute 0.
-    let n_query = query_sparse_embeddings.len();
-
-    // One estimator per (centre, query vector): query_to_centroid_dot_product and
-    // scaled_query_sum are constant across every code encoded against that centre.
-    // Codes are decoded through their own `centre_id`, never the posting they sit
-    // in (a posting can hold codes encoded against an older centre). A namespace
-    // keeps every centre it ever had (splits and rebuilds add them; codes keep
-    // theirs), so the table is filled lazily: a centre's estimators are built by
-    // the first scoring thread that meets one of its codes, and a search pays
-    // only for the centres its probed codes use. A code naming a centre the
-    // layout does not have is skipped (and counted).
-    let pass1_bits = config.pass1_bits;
-    let pass1_style = QuantisationStyle::pass1(pass1_bits);
-    let dim = rotated_sparse.first().map_or(0, Vec::len);
-    let query_sums: Vec<f32> = rotated_sparse.iter().map(|q| Pass1Estimator::query_sum(q)).collect();
-    let centre_estimators = CentreEstimators::new(layout);
-    let estimators_of = |centre_id: u32| -> Option<&[Pass1Estimator]> {
-        centre_estimators
-            .cell(centre_id)?
-            .get_or_init(|| {
-                let centre = layout.centre(centre_id)?;
-                Some(
-                    query_sparse_embeddings
-                        .iter()
-                        .zip(&query_sums)
-                        .map(|(q, &sum)| Pass1Estimator::with_query_sum(pass1_bits, centre_id, q, centre, sum))
-                        .collect(),
-                )
-            })
-            .as_deref()
-    };
-
-    // Rayon splits the *entries* (by position in the scan), not the clusters: IVF
-    // clusters are heavily skewed (one cluster can hold a third of a corpus), and
-    // splitting by cluster left that cluster's scan on a single thread. Entries are
-    // read in place from `sparse_by_cluster`'s buffers; nothing is copied or listed.
-    let n_entries = sparse_by_cluster.len();
-
-    // Score each entry into its own row of a flat `n_query`-wide matrix: row[i] is
-    // max_j ⟨q_i, d_j⟩ over that entry's chunks. Rows start at NEG_INFINITY so an
-    // observed-but-negative max is kept (true ColBERT MaxSim, no clipping to 0).
-    // Skipped entries (filtered, corrupt, wrong style, empty) are marked in `kept`.
-    // Scoring reads each entry zero-copy from its rkyv archive (packed words copied
-    // into a per-worker reused buffer), so no per-entry or per-doc allocation.
-    let mut entry_maxes = vec![f32::NEG_INFINITY; n_entries * n_query];
-    let mut kept = vec![false; n_entries];
-    let mut doc_orders = vec![DocOrder::default(); n_entries];
-    entry_maxes
-        .par_chunks_mut(n_query)
-        .zip(kept.par_iter_mut())
-        .zip(doc_orders.par_iter_mut())
-        .enumerate()
-        .with_min_len(MIN_ONE_BIT_ENTRIES_PER_TASK / pass1_bits)
-        .for_each_init(Vec::<u64>::new, |words_buf, (i, ((row, kept), doc_order))| {
-            let Some((cluster_id, doc_id, raw_bytes)) = sparse_by_cluster.get(i) else {
-                return;
-            };
-            if doc_filter.as_ref().is_some_and(|f| !f(doc_id)) {
-                return;
-            }
-            let entry = Pass1Entry {
-                cluster_id,
-                doc_id,
-                raw_bytes,
-            };
-            *kept = score_pass1_entry(namespace, &entry, &pass1_style, dim, &rotated_sparse, &estimators_of, words_buf, row);
-            *doc_order = DocOrder::new(doc_id, i);
-        });
+    let scorer = Pass1Scorer::new(config, namespace, layout, query_sparse_embeddings, rotated_sparse);
+    let wave = scorer.score(&sparse_by_cluster, doc_filter.as_ref());
 
     #[cfg(test)]
-    test_hooks::note_estimator_centres(namespace, centre_estimators.built());
+    test_hooks::note_estimator_centres(namespace, scorer.built());
 
-    // Group entries by document (a document's chunks can sit in several probed
-    // clusters) by sorting the kept entries' `DocOrder`s, then fold each group's
-    // rows with an element-wise max and collapse it to S(q, d). Sorting replaces a
-    // per-document HashMap entry — and its key/row allocations — per worker, plus
-    // the cross-worker merge of those maps. The sort keys are contiguous integers:
-    // a comparator that looked each doc id up in the scan (a random read per side
-    // of every comparison) cost more than scoring every entry.
-    let doc_id_of = |entry: u32| sparse_by_cluster.get(entry as usize).map_or(&[][..], |(_, doc_id, _)| doc_id);
-    let mut order: Vec<DocOrder> = doc_orders
-        .into_iter()
-        .zip(&kept)
-        .filter(|(_, kept)| **kept)
-        .map(|(order, _)| order)
-        .collect();
-    order.par_sort_unstable_by(|a, b| a.cmp_by(b, doc_id_of));
-    let mut doc_maxes = vec![f32::NEG_INFINITY; n_query];
     // Each document as (its first entry, S(q, d)); its id is looked up only if it
     // survives the cut below, not for every probed document.
-    let mut sparse_ranked: Vec<(u32, f32)> = order
-        .chunk_by(|a, b| a.cmp_by(b, doc_id_of).is_eq())
-        .map(|group| {
-            doc_maxes.fill(f32::NEG_INFINITY);
-            for order in group {
-                let i = order.entry as usize;
-                for (doc_max, &entry_max) in doc_maxes.iter_mut().zip(&entry_maxes[i * n_query..(i + 1) * n_query]) {
-                    if entry_max > *doc_max {
-                        *doc_max = entry_max;
-                    }
-                }
-            }
-            (group[0].entry, maxsim_score(&doc_maxes))
-        })
-        .collect();
+    let doc_id_of = |entry: u32| sparse_by_cluster.get(entry as usize).map_or(&[][..], |(_, doc_id, _)| doc_id);
+    let mut sparse_ranked: Vec<(u32, f32)> = wave.scores().collect();
 
     // Keep the top first_pass_sparse_search_top_k candidates. Pass 2 re-scores and
     // heap-ranks them, so their order here is irrelevant: an O(n) partition is enough
@@ -2518,72 +2255,6 @@ mod tests {
 
     // ── ColBERT MaxSim pass-1 tests ───────────────────────────────────────────
 
-    /// Grouping by `DocOrder` must sort and group exactly as comparing the ids'
-    /// bytes does, or Pass 1 would split a document or merge two: ids of 0–40
-    /// bytes, many sharing a 16-byte head, with zero bytes where padding sits.
-    #[test]
-    fn doc_order_sorts_and_groups_as_the_id_bytes_do() {
-        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = move || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
-        let shared = [7u8; 16];
-        let ids: Vec<Vec<u8>> = (0..4_000)
-            .map(|_| {
-                let len = (next() % 41) as usize;
-                let mut id: Vec<u8> = (0..len).map(|_| (next() % 3) as u8).collect();
-                if next() % 2 == 0 {
-                    let n = len.min(16);
-                    id[..n].copy_from_slice(&shared[..n]);
-                }
-                id
-            })
-            .collect();
-        let doc_id_of = |entry: u32| ids[entry as usize].as_slice();
-        let mut orders: Vec<DocOrder> = ids.iter().enumerate().map(|(i, id)| DocOrder::new(id, i)).collect();
-        orders.sort_by(|a, b| a.cmp_by(b, doc_id_of));
-        let sorted: Vec<&[u8]> = orders.iter().map(|o| doc_id_of(o.entry)).collect();
-        let mut expected: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
-        expected.sort();
-        assert_eq!(sorted, expected);
-        for pair in orders.windows(2) {
-            let same = pair[0].cmp_by(&pair[1], doc_id_of).is_eq();
-            assert_eq!(same, doc_id_of(pair[0].entry) == doc_id_of(pair[1].entry));
-        }
-    }
-
-    #[test]
-    fn maxsim_score_sums_positive_maxima() {
-        assert_eq!(maxsim_score(&[1.0, 0.5, 0.25]), 1.75);
-    }
-
-    #[test]
-    fn maxsim_score_keeps_negative_maxima_no_clipping() {
-        // True ColBERT: an observed negative per-token max is summed as-is, not
-        // clipped to 0. 0.8 + (-0.5) = 0.3 (a ReLU clip would have given 0.8).
-        assert!((maxsim_score(&[0.8, -0.5]) - 0.3).abs() < 1e-6);
-    }
-
-    #[test]
-    fn maxsim_score_all_negative_is_negative() {
-        // The reviewer's case: every per-token max is negative → the document's
-        // sparse score is negative, not floored at 0.
-        assert!((maxsim_score(&[-0.5, -0.25, -0.1]) - (-0.85)).abs() < 1e-6);
-        assert!(maxsim_score(&[-0.5, -0.25, -0.1]) < 0.0);
-    }
-
-    #[test]
-    fn maxsim_score_treats_unobserved_tokens_as_zero() {
-        // A token never matched against any probed chunk arrives as NEG_INFINITY
-        // and contributes 0 (absence is neutral), while an observed negative counts.
-        assert!((maxsim_score(&[0.6, f32::NEG_INFINITY]) - 0.6).abs() < 1e-6);
-        assert!((maxsim_score(&[f32::NEG_INFINITY, -0.4]) - (-0.4)).abs() < 1e-6);
-        assert_eq!(maxsim_score(&[f32::NEG_INFINITY, f32::NEG_INFINITY]), 0.0);
-    }
-
     /// End-to-end: not clipping negative maxima actually **flips** the pass-1 winner.
     ///
     /// Clusters c1=[1,0,0,0], c2=[0,1,0,0]; query tokens q1=[1,0,0,0], q2=[0,1,0,0]
@@ -3142,45 +2813,6 @@ mod tests {
         .expect("concurrent searches did not all finish");
         for result in all {
             assert_eq!(result, expected);
-        }
-    }
-}
-
-/// Pass-1 estimators per centre for one search, built on first use (see
-/// [`search`]). Indexed by centre id when the ids are dense enough, so a lookup
-/// is an index and creating the table costs one empty slot per id, not one
-/// estimator per centre.
-enum CentreEstimators {
-    Dense(Vec<std::sync::OnceLock<Option<Vec<Pass1Estimator>>>>),
-    Sparse(HashMap<u32, std::sync::OnceLock<Option<Vec<Pass1Estimator>>>>),
-}
-
-impl CentreEstimators {
-    /// Ids above this are kept in a map rather than a table indexed by id.
-    const DENSE_LIMIT: u32 = 1 << 22;
-
-    fn new<L: IvfLayout + ?Sized>(layout: &L) -> Self {
-        match layout.max_centre_id() {
-            Some(max) if max < Self::DENSE_LIMIT => Self::Dense((0..=max).map(|_| std::sync::OnceLock::new()).collect()),
-            Some(_) => Self::Sparse(layout.centre_ids().into_iter().map(|id| (id, std::sync::OnceLock::new())).collect()),
-            None => Self::Dense(Vec::new()),
-        }
-    }
-
-    fn cell(&self, centre_id: u32) -> Option<&std::sync::OnceLock<Option<Vec<Pass1Estimator>>>> {
-        match self {
-            Self::Dense(cells) => cells.get(centre_id as usize),
-            Self::Sparse(cells) => cells.get(&centre_id),
-        }
-    }
-
-    /// How many centres' estimators were built.
-    #[cfg(test)]
-    fn built(&self) -> usize {
-        let built = |c: &std::sync::OnceLock<Option<Vec<_>>>| c.get().is_some_and(Option::is_some);
-        match self {
-            Self::Dense(cells) => cells.iter().filter(|c| built(c)).count(),
-            Self::Sparse(cells) => cells.values().filter(|c| built(c)).count(),
         }
     }
 }
