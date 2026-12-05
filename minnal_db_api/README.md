@@ -1025,6 +1025,12 @@ curl -X POST http://localhost:8080/stores/profiles/semantic-search/filtered \
   }'
 ```
 
+When the predicate matches at most the store's `first_pass_top_k` documents
+(default 1,000), every match is scored directly by its whole-document
+embedding, rather than only those in the postings nearest the query, so the
+results are the best matches there are. A broader predicate is applied to the
+candidates as the index is searched.
+
 The response has the same shape as the unfiltered endpoint, plus
 `degraded_fields` as in [`POST /stores/{ns}/query`](#post-storesnsquery).
 

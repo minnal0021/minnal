@@ -1,6 +1,8 @@
 # Filtered semantic search: choosing a strategy and widening the probe
 
-Status: proposal, not built. Its open questions are listed under *Decisions*.
+Status: Part 1, the exact path, is built. A search takes it when its
+predicate matches at most `first_pass_top_k` documents. The rest is a
+proposal, and its open questions are listed under *Decisions*.
 
 A filtered semantic search answers a question like "documents about mortgage
 refinancing whose `region` is `EU`". It has two parts:
@@ -8,14 +10,14 @@ refinancing whose `region` is `EU`". It has two parts:
 - the **predicate**, a condition on indexed fields;
 - the **query**, a text whose meaning the results should be close to.
 
-minnal evaluates the predicate first and then runs its two-pass vector search,
-skipping every document the predicate rejects. This document explains why that
-returns too few results when the predicate matches few documents, and why it
-does more work than needed when the predicate matches many. It then proposes
-three changes:
+minnal evaluates the predicate first. When it matches few documents, minnal
+scores each of them directly. Otherwise it runs its two-pass vector search,
+skipping every document the predicate rejects. This document explains why
+that search can hand its second pass too few candidates, and why it does more
+work than needed when the predicate matches many. It describes three changes:
 
-1. A **planner** that picks a strategy from the number of matches.
-2. An **exact path** for predicates that match few documents.
+1. An **exact path** for predicates that match few documents (built).
+2. A **planner** that picks a strategy from the number of matches.
 3. An **adaptive probe** that keeps reading postings until it has found enough
    matching candidates.
 
@@ -56,36 +58,47 @@ scans of pgvector (*Prior art*, at the end).
 - **Fill**: whether a search returns `top_k` results. A search is *under-filled*
   when it returns fewer while more matches exist.
 
-## How a filtered search runs today
+## How a filtered search runs
 
-`DocStore::search_semantic_filtered` (`doc_store/query.rs`) works in two phases:
+`DocStore::search_semantic_filtered` (`doc_store/semantic_search.rs`) works in
+two phases:
 
 1. **Evaluate the predicate.** `Database::query_filter`
    (`db/indexing/row_filter.rs`) evaluates it against the field indexes and
-   returns a membership test, `RowFilter`. If at most 10,000 documents match,
-   the test is a set of their keys. Otherwise it keeps the field index's row
-   bitmap, and turns each key it is asked about into its row id:
+   returns a membership test, `RowFilter`, with the number of matches, `|M|`.
+   If at most 10,000 documents match, the test is a set of their keys.
+   Otherwise it keeps the field index's row bitmap, and turns each key it is
+   asked about into its row id:
    - in a `u64` store, by computing the id from the key;
    - in other stores, by looking the key up in the row map.
-2. **Search with the test.** `semantic_search::service::search` chooses the
-   `max_probes` nearest postings and reads every entry in them. Before scoring
-   an entry it asks the test about the entry's document, and skips it on a no.
+2. **Search, in one of two ways:**
+   - **At most `first_pass_top_k` matches:** the exact path (Part 1) scores
+     every match by its whole-document code. Pass 1 would keep every match it
+     found anyway, so it has nothing to add.
+   - **More matches:** `semantic_search::service::search` chooses the
+     `max_probes` nearest postings and reads every entry in them. Before
+     scoring an entry it asks the test about the entry's document, and skips
+     it on a no. This is **inline filtering**.
 
-The test runs before Pass 1 picks its candidates. So it is a **pre-filter in
-the scoring sense**: a rejected document never takes a candidate's place.
+The inline test runs before Pass 1 picks its candidates. So it is a
+**pre-filter in the scoring sense**: a rejected document never takes a
+candidate's place.
 
-There are two problems.
+Inline filtering has two problems.
 
-**Selective predicates are under-filled, and nothing says so.** The choice of
-postings ignores the predicate. A match whose chunks all sit outside the
-nearest `max_probes` postings is never seen. Suppose a predicate matches 0.1%
-of FiQA, about 58 documents. A search reads about 28% of the store's entries,
-so it can expect to see about 16 of them. It returns those 16. The response
-looks like a complete answer, and a caller cannot tell it from one.
+**The candidate pool can be short, and nothing says so.** The choice of
+postings ignores the predicate, so a match whose chunks all sit outside the
+nearest `max_probes` postings is never seen. On FiQA a search reads about 28%
+of the store's entries. A predicate matching 3% of the store, about 1,700
+documents, can expect about 480 of them in the postings read: half the 1,000
+candidates Pass 2 is meant to rank. A request that lowers `max_probes` can
+lose more, down to fewer than `top_k` results. Either way the response looks
+like a complete answer.
 
 **The work does not shrink with the predicate.** Every probed posting is read
 in full, values included, and the test runs only once an entry's code is in
-memory. A predicate matching 1% of the store costs as much I/O as no predicate.
+memory. A predicate matching 2% of the store costs as much I/O as no
+predicate.
 
 ## What the design must keep
 
@@ -109,9 +122,11 @@ strategies, or a mix of them.
 
 - **Pre-filter (exact).** Take the matches and score each one directly, with no
   index. The result is exact, and the cost grows with `|M|`, so this is right
-  when `|M|` is small.
+  when `|M|` is small. minnal does this for predicates matching at most
+  `first_pass_top_k` documents.
 - **Inline filter.** Search the index and skip non-matching documents as they
-  are scanned. This is what minnal does today, with a fixed number of probes.
+  are scanned. minnal does this for larger predicates, with a fixed number of
+  probes.
   It is cheap when matches are common: the nearest postings already hold
   plenty of them.
 - **Post-filter.** Run the unfiltered search and drop non-matching results. It
@@ -126,23 +141,29 @@ planner below decides at query time.
 
 ### What it does
 
-When the planner picks it (Part 3), the search skips Pass 1 entirely:
+A search takes the exact path when its predicate matches at most
+`first_pass_top_k` documents (`service/exact.rs`). The planner of Part 3 would
+also send it larger predicates, where the exact path is cheaper than reading
+postings. The exact path skips Pass 1 entirely:
 
-1. Turn the matches into document keys. In key-set mode the filter already
-   holds them. In bitmap mode they are resolved from the row bitmap
-   (`keys_for_rows`), one row-map lookup per match.
-2. Read every match's whole-document code with `get_dense_entries_batch`, in
-   batches of a few thousand to bound memory. One code is about 800 bytes at
-   768 dimensions, so 10,000 matches are about 8 MB.
+1. Turn the matches into document keys, sorted (`Database::matching_keys`).
+   In key-set mode the filter already holds them. That is always the case
+   here, because `first_pass_top_k` is at most 10,000, the key-set limit. In
+   bitmap mode they are resolved from the row bitmap (`keys_for_rows`), one
+   row-map lookup per match.
+2. Read the matches' whole-document codes with `get_dense_entries_batch`, 2,048
+   at a time to bound memory. One code is about 800 bytes at 768 dimensions,
+   so a batch is about 1.6 MB.
 3. Holding a `SCORING_GATE` permit, score each code against the query with the
-   Pass-2 estimator, and keep the best `top_k` in a heap. Release the permit
+   Pass-2 estimator, and keep the best `top_k` in a heap (`service/pass2.rs`, which Pass 2 also
+   scores through). Release the permit
    before reading the next batch, because a permit is never held across an
    `.await`.
 
 A match with no dense code is skipped. Such a document is not yet embedded, or
-has no text, so today's search would not find it either. A dense code written
-against anything but the zero centre is skipped and counted, as Pass 2 does
-now.
+has no text, so the indexed search would not find it either. A dense code
+written against anything but the zero centre is skipped and counted, as in
+Pass 2.
 
 ### Why it is exact
 
@@ -413,7 +434,8 @@ This is the cost under `adaptive`. Under `fixed` the inline cost is
 `c_entry × W₁` alone (Part 2, *Choosing the probe strategy*).
 
 The planner picks the smaller, with one rule ahead of the model: when
-`|M| ≤ T` it always takes the exact path, since Pass 1 has no selection to make.
+`|M| ≤ T` it always takes the exact path, since Pass 1 has no selection to
+make. That rule is built, with Part 1.
 Both constants are measured and fixed in `defaults.rs`, not user settings.
 
 An estimate from the measurements in `Pass1-Latency-And-Code-Width-Design.md`
@@ -590,7 +612,8 @@ files under `semantic_search/service/`:
 - **`probe_waves.rs`**: wave 1's sizing, the later waves and the stopping
   rules, used by filtered and unfiltered searches alike.
 - **`filtered.rs`**: the planner and the switch to the exact path.
-- **`exact.rs`**: the exact path.
+- **`exact.rs`**: the exact path (built), scoring through `pass2.rs`, which
+  Pass 2 shares.
 
 `search()` gains a way to score one wave into an existing per-document state,
 and an unfiltered search runs through the waves too. Under `fixed`, or when
@@ -614,9 +637,13 @@ only. The cost constants are not settings.
 
 ## How it is judged
 
-1. **The exact path equals brute force.** A unit test compares its results
-   with dense scoring of every match, by id and score, in both filter modes
-   (key set and bitmap) and in `u64` and `str` stores.
+1. **The exact path equals brute force** (built). A unit test checks that it
+   returns the same documents, scores and order as an indexed search that
+   reads every posting and hands every match to Pass 2, and that a search
+   reading one posting misses matches it finds. A doc-store test checks it
+   returns exactly the matches in `u64` and `str` stores, with keys resolved
+   from the bitmap. Another checks it finds every match while a search
+   reading one posting does not.
 2. **Waves stop as specified.** A unit test checks each stopping rule (`m ≥ T`,
    `m = |M|`, the ceiling, every posting read) on a small partition with known
    matches. A second checks the switch to the exact path on a predicate placed
@@ -653,10 +680,10 @@ only. The cost constants are not settings.
 
 ## Order of work
 
-1. The sweep harness, measuring today's search and a forced exact path. This
-   confirms the under-fill and gives the constants.
-2. Part 1 and the planner without waves (exact, or today's inline). This fixes
-   the selective case.
+1. Part 1, the exact path, with the rule `|M| ≤ T`. Built.
+2. The sweep harness, measuring the inline search and a forced exact path.
+   This confirms the under-fill and gives the constants, then the planner
+   without waves (exact or inline) from them.
 3. Part 2: waves, stopping rules, the `probe_strategy` and `probe_ceiling`
    settings, the switch, and the response's `probe` and `filter` objects. The
    unfiltered form can land first, since it needs no planner.

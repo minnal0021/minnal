@@ -112,11 +112,15 @@ impl DocStore {
     /// that also satisfy an index `predicate`.
     ///
     /// This is a two-phase operation:
-    /// 1. Execute `predicate` against the index layer to obtain a set of matching
-    ///    document IDs (same semantics as [`query`]).
-    /// 2. Run ANN search, but skip any candidate whose raw ID bytes are not in
-    ///    that set — so only documents that pass both the semantic ranking *and*
-    ///    the predicate are returned.
+    /// 1. Execute `predicate` against the index layer to obtain its matching
+    ///    documents (same semantics as [`query`]).
+    /// 2. If they number at most `first_pass_top_k`, score every one of them
+    ///    by its whole-document code (the exact path): Pass 1 would have
+    ///    nothing to choose between, and an indexed search would miss the
+    ///    matches outside the postings it reads.
+    /// 3. Otherwise run the ANN search, skipping any candidate the predicate
+    ///    does not match before it is scored, so only documents that pass both
+    ///    the semantic ranking *and* the predicate are returned.
     ///
     /// Returns the same errors as [`search_semantic`], and propagates any index
     /// query errors from `predicate`.
@@ -148,22 +152,41 @@ impl DocStore {
                 .namespace_semantics(namespace, schema.ns_id, &self.schemas.vector_settings(namespace)?.0, overrides)
                 .await?;
 
-            // Phase 1: evaluate the predicate into a test on document keys. Pass 1
-            // applies it to every chunk it scans, before scoring, so the predicate
-            // filters candidates ahead of top-k selection (a pre-filter: a selective
-            // predicate still gets its top k). The matches stay a row bitmap unless
-            // they are few (`db::indexing::row_filter`): they are never all turned
-            // into keys. A degraded predicate index means the candidate set itself
-            // is short, so the ANN results are filtered against an incomplete
-            // allow-list. That has to reach the caller just as it does for a plain
-            // query.
+            // Phase 1: evaluate the predicate into a test on document keys. The
+            // matches stay a row bitmap unless they are few
+            // (`db::indexing::row_filter`), and are turned into keys only when the
+            // exact path below scores every one. A degraded predicate index means
+            // the matches themselves are short, so the results are drawn from an
+            // incomplete allow-list. That has to reach the caller just as it does
+            // for a plain query.
             let schema_ns_id = schema.ns_id.ok_or_else(|| DocStoreError::MissingNsId {
                 namespace: namespace.to_owned(),
             })?;
             let (filter, outcome) = self.db.query_filter(schema_ns_id, predicate.to_owned()).await?;
             let degraded_fields = self.degraded_field_names(schema_ns_id, &outcome);
 
-            // Phase 2: ANN search with the filter closure.
+            // Phase 2, exact path: few enough matches that Pass 1 would keep them
+            // all, so every match is scored by Pass 2's estimator instead, with no
+            // posting read (`Filtered-Search-Design.md` → Part 1). Whole-document
+            // codes do not depend on the partition, so no routing epoch is taken.
+            if outcome.total <= ns.config.first_pass_sparse_search_top_k {
+                let keys = self.db.matching_keys(schema_ns_id, filter).await?;
+                if keys.is_empty() {
+                    return Ok(Page::from_vec(Vec::new(), pagination).with_degraded_fields(degraded_fields));
+                }
+                let (query_dense, _) = ns.query_embeddings(&self.db, query_text).await?;
+                let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)
+                    .await
+                    .map_err(|e| DocStoreError::EmbeddingFailed(e.to_string()))?;
+                let partition = ns.partition.snapshot();
+                let all =
+                    crate::semantic_search::service::search_exact(&ns.config, namespace, &*partition, &query_dense, &db_store, keys, None).await?;
+                return Ok(Page::from_vec(all, pagination).with_degraded_fields(degraded_fields));
+            }
+
+            // Phase 2, inline: the ANN search, testing each scanned chunk's
+            // document against the filter before scoring it, so the predicate
+            // filters candidates ahead of top-k selection (a pre-filter).
             let (query_dense, query_sparse) = ns.query_embeddings(&self.db, query_text).await?;
 
             let db_store = vector_kv::DbVectorStore::new(&self.db, namespace)

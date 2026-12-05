@@ -221,6 +221,8 @@ A third namespace, `{ns}_sparse_vector_meta`, records which postings hold each d
 
 The attribute-predicate filter is applied **only in Pass 1**. Pass 2 operates on the already-filtered candidate list.
 
+A predicate that matches at most `first_pass_top_k` documents skips the postings altogether: every match's MultiBit entry is fetched by `doc_id` and scored as in Pass 2, so a selective predicate gets its true best matches wherever their chunks are filed.
+
 #### RaBitQ Quantisation
 
 RaBitQ encodes a floating-point vector as a compact bit string plus scalar correction factors (`addition_factor`, `scaling_factor`) and a per-vector `error_bound`. The error bound guarantees that the estimated dot product deviates from the true dot product by at most `error_bound` with high probability.

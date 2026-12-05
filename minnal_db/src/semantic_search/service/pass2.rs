@@ -1,8 +1,10 @@
 //! Pass 2's scoring: a document's whole-document (dense) code scored against
 //! the query, and the best `top_k` kept. [`search`](super::search) ranks its
-//! Pass-1 candidates through it and
+//! Pass-1 candidates through it,
 //! [`pass1_probe_trace`](super::pass1_probe_trace) reports Pass-2 scores
-//! through it, so a document gets the same score whichever way it is reached.
+//! through it, and the exact path ([`search_exact`](super::search_exact))
+//! ranks every match of a selective predicate through it, so a document gets
+//! the same score whichever way it is reached.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;

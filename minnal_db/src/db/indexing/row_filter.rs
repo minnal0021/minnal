@@ -104,6 +104,19 @@ impl Database {
         };
         Ok((RowFilter(matches), outcome))
     }
+
+    /// The keys of every document `filter` matches, sorted. Free for a filter
+    /// held as keys; one key lookup per match for one held as rows. For a
+    /// search that scores every match (the exact path), which takes it only
+    /// for predicates matching few documents.
+    pub(crate) fn matching_keys(&self, namespace_id: NamespaceId, filter: RowFilter) -> Result<Vec<Vec<u8>>> {
+        let mut keys: Vec<Vec<u8>> = match filter.0 {
+            Matches::Keys(keys) => keys.into_iter().collect(),
+            Matches::Rows { rows, .. } => super::query::keys_for_rows(&*self.get_store(namespace_id)?, rows.iter())?,
+        };
+        keys.sort_unstable();
+        Ok(keys)
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +142,9 @@ mod tests {
             assert_eq!(filter.contains(&key(i)), i % 3 == 0, "key {i}");
         }
         assert!(!filter.contains(&key(n + 100)), "a key never written matches nothing");
+        let mut want: Vec<Vec<u8>> = (0..n).filter(|i| i % 3 == 0).map(&key).collect();
+        want.sort();
+        assert_eq!(db.matching_keys(ns, filter).unwrap(), want, "matching keys, sorted");
     }
 
     /// Few matches are held as keys; more stay a bitmap and each key is looked

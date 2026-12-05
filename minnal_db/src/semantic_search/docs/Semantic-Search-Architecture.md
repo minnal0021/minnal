@@ -512,6 +512,14 @@ A filtered semantic search (`POST /stores/{ns}/semantic-search/filtered`) combin
 
 Pass 1 applies `doc_filter` to each entry before scoring it, so a document that fails the test is never scored and never reaches Pass 2, which does not test it again. Because the test runs before the top `first_pass_top_k` are chosen, it is a **pre-filter**: a selective condition still gets up to `top_k` matching results, rather than whatever survives of an unfiltered top 100.
 
+Pass 1 still sees only the matches in the postings it reads, and a match whose chunks all lie elsewhere is never found. When the condition matches few documents, that can lose most of them. So a condition matching at most `first_pass_top_k` documents, where Pass 1 would have nothing to choose between anyway, takes the **exact path** (`service/exact.rs`) instead:
+
+1. The matches' keys are read from the test, sorted.
+2. Their whole-document codes are read by key, 2,048 at a time.
+3. Each is scored with Pass 2's estimator, and the best `top_k` are returned.
+
+It reads no posting, and it needs no routing epoch, since whole-document codes do not depend on the partition. Its result is the true top `top_k` of the matches under Pass 2's score. `Filtered-Search-Design.md` gives the design, and the planned choice of strategy for larger conditions.
+
 How the test is built depends on how many documents match:
 
 - **Up to 10,000 matches:** they are turned into a set of document keys, the cheapest test per candidate.

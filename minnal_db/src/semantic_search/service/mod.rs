@@ -5,7 +5,10 @@
 //! probing, and result ranking.  Raw text is forwarded to the service as-is.
 
 pub(crate) mod embedding_service;
+mod exact;
 mod pass2;
+
+pub use exact::search_exact;
 
 use pass2::{DenseScorer, TopK};
 
