@@ -388,6 +388,79 @@ a split by its own length. That is bounded by the ceiling and, with a
 predicate, by Part 3's switch to the exact path. Other searches and writes do
 not wait, because entering the epoch never blocks.
 
+### Measured
+
+The frozen eval compares the two strategies on one index
+(`MINNAL_BENCH_ADAPTIVE=1`, `eval/frozen_eval/adaptive.rs`; commit 2caf777,
+gemma embeddings, 1-bit Pass-1 codes, `first_pass_top_k` 1,000, ceiling
+4,096). Each setting runs every judged BEIR test query once with a fixed
+probe and once with an adaptive one. SciFact has 5,183 documents in 138
+postings; FiQA has 57,600 in 981.
+
+The filtered rows use a predicate keeping every `k`-th document by row
+number. That has nothing to do with topic, so the matches are spread evenly
+over the postings: the `tenant_id` case above. A filtered row is judged
+against the relevant documents the predicate keeps, and a query with none is
+left out. The *exact* row scores every match, which no index search can beat,
+and shows how far each probe falls short of it. Every predicate here matches
+more than 1,000 documents, so the store would search the index, not take the
+exact path.
+
+nDCG is given at @10 / @20 / @30 / @40 / @50 / @100.
+
+**Without a predicate**, adaptive changes nothing once the nearest postings
+hold 1,000 documents. On FiQA that is from `max_probes` 16 up, including the
+default 256, where both read the same postings and score the same in the same
+time (3.9 ms median). Below that, the fixed probe hands Pass 2 a short pool
+and adaptive fills it:
+
+| Store, `max_probes` | Fixed | Adaptive | Postings read |
+|---|---|---|---|
+| SciFact, 4 | 0.695 / 0.701 / 0.703 / 0.706 / 0.706 / 0.707 | 0.765 / 0.770 / 0.771 / 0.774 / 0.775 / 0.776 | 4 → 20.6 |
+| SciFact, 8 | 0.727 / 0.732 / 0.734 / 0.736 / 0.738 / 0.739 | 0.765 / 0.770 / 0.771 / 0.774 / 0.775 / 0.776 | 8 → 20.6 |
+| SciFact, 16 | 0.753 / 0.758 / 0.759 / 0.761 / 0.763 / 0.764 | 0.757 / 0.761 / 0.763 / 0.765 / 0.766 / 0.767 | 16 → 19.5 |
+| FiQA, 4 | 0.392 / 0.414 / 0.421 / 0.426 / 0.430 / 0.439 | 0.441 / 0.464 / 0.475 / 0.481 / 0.484 / 0.497 | 4 → 13.1 |
+| FiQA, 8 | 0.425 / 0.447 / 0.458 / 0.463 / 0.466 / 0.478 | 0.440 / 0.463 / 0.474 / 0.480 / 0.483 / 0.496 | 8 → 12.9 |
+
+SciFact at 32 and 64, and FiQA at 16, 32, 64 and 256, are identical under both.
+
+**With a predicate**, a fixed probe falls short whenever the nearest postings
+hold fewer than 1,000 matches, and adaptive reads on until they do:
+
+| Store, matches, `max_probes` | Exact | Fixed | Adaptive | Postings read |
+|---|---|---|---|---|
+| SciFact, 2,592, 16 | 0.825 / 0.827 / 0.827 / 0.829 / 0.829 / 0.834 | 0.782 / 0.783 / 0.783 / 0.783 / 0.783 / 0.787 | 0.818 / 0.819 / 0.819 / 0.821 / 0.822 / 0.826 | 16 → 39.9 |
+| FiQA, 28,800, 16 | 0.512 / 0.537 / 0.546 / 0.552 / 0.557 / 0.568 | 0.486 / 0.509 / 0.516 / 0.521 / 0.526 / 0.536 | 0.495 / 0.519 / 0.526 / 0.532 / 0.537 / 0.547 | 16 → 24.5 |
+| FiQA, 5,760, 16 | 0.628 / 0.643 / 0.651 / 0.657 / 0.661 / 0.666 | 0.596 / 0.613 / 0.621 / 0.624 / 0.625 / 0.627 | 0.624 / 0.639 / 0.648 / 0.653 / 0.657 / 0.663 | 16 → 145.9 |
+| FiQA, 5,760, 64 | (as above) | 0.623 / 0.637 / 0.644 / 0.653 / 0.654 / 0.658 | 0.624 / 0.640 / 0.647 / 0.652 / 0.656 / 0.662 | 64 → 135.0 |
+| FiQA, 1,440, 16 | 0.802 / 0.807 / 0.811 / 0.811 / 0.811 / 0.815 | 0.756 / 0.762 / 0.762 / 0.762 / 0.762 / 0.762 | 0.792 / 0.797 / 0.802 / 0.802 / 0.802 / 0.805 | 16 → 662 |
+| FiQA, 1,440, 64 | (as above) | 0.786 / 0.797 / 0.797 / 0.797 / 0.797 / 0.801 | 0.792 / 0.797 / 0.802 / 0.802 / 0.802 / 0.805 | 64 → 701 |
+| FiQA, 1,440, 256 | (as above) | 0.792 / 0.802 / 0.802 / 0.802 / 0.802 / 0.806 | 0.792 / 0.797 / 0.802 / 0.802 / 0.802 / 0.805 | 256 → 677 |
+
+Where the fixed probe already found 1,000 matches (FiQA's 28,800 at 64 and
+256 postings, its 5,760 at 256), the two are identical and are left out. The
+query counts are those with a relevant match: 152 on SciFact; 478, 143 and 46
+on FiQA.
+
+Three things stand out:
+
+- **Adaptive closes most of the gap to the exact ranking at a small
+  `max_probes`.** At 16 postings it recovers 85% of the gap on SciFact's half,
+  and 88% of it on FiQA's tenth.
+- **It never loses at @10, and elsewhere loses little.** The largest loss
+  is FiQA's 1,440 matches at 256 postings: 0.005 at @20 to @50, on 46
+  queries. A fixed probe there found 515 matches, so Pass 2 ranked all of
+  them; adaptive found 1,146 and Pass 1 cut them to 1,000 by its coarser
+  score, losing one relevant match that Pass 2 would have ranked well. A
+  pool cut by Pass 1 can lose a document that a smaller, uncut pool kept.
+  The only other loss is 0.001 at @40 for FiQA's 5,760 matches at 64
+  postings.
+- **A rare predicate makes it read most of the store.** For 1,440 matches,
+  2.5% of FiQA, adaptive read about 680 of 981 postings, which took 5.5 to
+  6.5 ms. That is still far cheaper than the exact path, which cost about
+  30 µs per match on every row: 44 ms for 1,440 matches, 168 ms for 5,760,
+  847 ms for 28,800. That cost is what Part 3's planner weighs.
+
 ## Part 3. The planner: exact or inline?
 
 ### Why the rule from Part 1 is not enough
