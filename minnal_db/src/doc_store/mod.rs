@@ -52,6 +52,8 @@ mod open;
 pub mod pagination;
 mod query;
 pub mod schema;
+#[cfg(feature = "semantic-search")]
+mod semantic_search;
 #[cfg(test)]
 mod tests;
 mod vector;
