@@ -3,12 +3,13 @@
 Status: Parts 1 to 3 are built. A filtered search takes the exact path when
 its predicate matches at most `first_pass_top_k` documents, and above that
 when the planner estimates it cheaper than reading the index; every search,
-filtered or not, reads the index with the adaptive probe unless its store sets
-`probe_strategy` to `fixed`. Part 4 is measured: the predicate check is
-batched, and reading only the matches' codes (4a) is measured to pay but not
-built yet. Part 5 is measured: a per-posting record of matches would save
-little on a store of FiQA's size, and is not built. The open questions are
-listed under *Decisions*.
+filtered or not, reads the index with the adaptive probe unless its store
+sets `probe_strategy` to `fixed`. Part 4 is measured: the predicate check is
+batched, and reading only the matches' codes (4a), measured in whole
+searches, does not pay on FiQA and is not built. Part 5 is measured: a
+per-posting record of matches would save little on a store of FiQA's size,
+and is not built. The design is complete: every question it raised is
+settled under *Decisions*.
 
 A filtered semantic search answers a question like "documents about mortgage
 refinancing whose `region` is `EU`". It has two halves. The **predicate**
@@ -970,17 +971,75 @@ Two things could make that a poor trade:
   about 1,000 bytes apart, and each becomes a read of its own: thousands of
   small reads in place of a few large ones.
 
-Part 5 measures it, as *matches only*, and it pays at every predicate tried.
-With the codes in the page cache, the small reads cost less than the codes
-they skip. At 256 postings, timed from the start of the read to the end of
-the check, it saves:
+Part 5 times the read on its own, as *matches only*: the keys, the check,
+then the matches' codes, against today's read followed by the check. Timed
+that way, at 256 postings, it saves 0.24 to 0.34 ms for predicates keeping a
+tenth of FiQA or one or two topics.
 
-- 0.03 ms when the predicate keeps half the documents;
-- 0.24 to 0.34 ms, 15 to 22% of the read, when it keeps a tenth of them, or
-  one or two topics.
+That comparison favours matches only. In a real search the check is not a
+step of its own: Pass 1 checks each batch of entries inside the task that
+scores them (4b), where it adds almost nothing to the search's time. Matches
+only cannot do that, since it must check every key before it reads any code,
+so it adds a pass over the keys that today's search does not make. Part 4b
+measured such a pass, walking the entries a second time, at about 0.2 ms.
 
-Not measured: codes read from a disk rather than the page cache, where each
-separate read can cost a seek. That needs its own run before 4a is built.
+So the saving has to be measured in whole searches. The frozen eval does
+that with a prototype (`MINNAL_BENCH_WHOLE_SEARCH=1`,
+`eval/frozen_eval/whole_search.rs`): a wrapper around the store whose
+posting scan reads the keys, checks them as Pass 1 does, and reads only the
+matches' codes. Every FiQA query searches each predicate that `auto` searches
+inline, both ways, at 64 and at 256 postings. The probe is fixed, because the
+adaptive probe sizes its next wave from the entries a scan returns, and the
+prototype changes that count. With a fixed probe both ways read the same
+postings, and they returned the same results in every search.
+
+Each search is timed twice:
+
+- **warm**, with all of the store's files in the page cache;
+- **cold**, with the posting codes' value-log files dropped from the page
+  cache just before the search, so the codes come from the disk (an NVMe
+  drive) while the keys and Pass 2's codes stay cached. This models a store
+  too large for memory whose key index still fits.
+
+The table gives the mean of a whole search, in ms, from the call to its
+results. *Today* is read through the prototype's wrapper with every code
+read, and stays within about 0.1 ms of a search through the store itself. A
+second run agreed with this one on every saving within 0.2 ms.
+
+| Predicate | max_probes | Warm: today | Warm: matches only | Cold: today | Cold: matches only |
+|---|--:|--:|--:|--:|--:|
+| 1 in 2 | 64 | 1.97 | 2.07 | 7.27 | 7.33 |
+| 1 in 2 | 256 | 3.50 | 3.92 | 6.59 | 7.12 |
+| 1 in 10 | 64 | 1.47 | 1.38 | 6.66 | 4.70 |
+| 1 in 10 | 256 | 2.97 | 2.90 | 6.34 | 7.96 |
+| Two largest topics | 64 | 1.81 | 1.82 | 6.99 | 6.14 |
+| Two largest topics | 256 | 3.22 | 3.42 | 6.54 | 7.52 |
+| Largest topic | 64 | 1.59 | 1.52 | 6.78 | 5.11 |
+| Largest topic | 256 | 3.04 | 3.10 | 6.35 | 7.77 |
+
+What it shows:
+
+- **Warm, matches only saves at most 0.1 ms**, under 7%. At the default 256
+  postings it saves 0.07 ms at best and costs up to 0.2 ms for a topic. When
+  half the documents match, it costs 0.1 to 0.4 ms: it pays for the extra
+  pass over the keys and skips few reads, since the codes it keeps lie close
+  enough together to be read in the same merged reads.
+- **Cold, at 64 postings, it saves 0.9 to 2.0 ms** (12 to 29%) for the
+  predicates keeping a tenth of the documents or one or two topics: it reads
+  fewer pages from the disk.
+- **Cold, at 256 postings, it costs 1.0 to 1.6 ms** (15 to 26%) for the same
+  predicates, and 0.5 ms when half the documents match. Today's cold search
+  is no slower at 256 postings than at 64, though it reads four times as
+  many codes, so its cost is not set by the codes it reads. A likely reason,
+  not checked, is the kernel's read-ahead: reading a quarter of the postings
+  touches most of the value log's pages in runs, which the kernel reads
+  ahead in large blocks, while a tenth of their matches is scattered single
+  pages, each a read of its own.
+
+On FiQA, then, 4a is not worth building. In memory it saves nothing at the
+default probe. From a disk it helps or hurts by more than it ever saves in
+memory, depending on how many postings are read, for a reason not yet
+understood. It is not built (decision 8).
 
 ## Part 5. Knowing where the matches are (measured; nothing built)
 
@@ -1110,12 +1169,16 @@ Three findings:
 - **Keys first, by posting, saves nothing.** It skips the codes of the same
   few postings, and splitting the read into two steps costs about as much as
   that saves.
-- **Matches only saves the most**: 0.03 to 0.05 ms when half the documents
-  match, and 0.10 to 0.34 ms, 10 to 22%, for the other predicates. It
-  skips every rejected code, in empty postings and full ones alike, so it
-  covers both of the bitmap's aims: a posting with no match costs only its
-  keys, and a posting with one match reads one code. The merged reads it
-  breaks cost less than the codes it skips, with the codes in the page cache.
+- **Matches only saves the most here**: 0.03 to 0.05 ms when half the
+  documents match, and 0.10 to 0.34 ms, 10 to 22%, for the other
+  predicates. It skips every rejected code, in empty postings and full ones
+  alike, so it covers both of the bitmap's aims: a posting with no match
+  costs only its keys, and a posting with one match reads one code.
+
+These ways are timed with a check of their own after the read, which a real
+search does not make: it checks inside the scoring. Matches only must make
+that pass, so this table overstates what it saves. In whole searches the
+saving disappears at the default probe (Part 4a).
 
 ### What follows
 
@@ -1124,19 +1187,18 @@ The bitmap is not worth building for FiQA-sized stores. Its best saving is
 field index, add work to every chunk write and need the correctness rules
 below.
 
-Matches only (Part 4a) is the change worth making. It saves up to 22% of
-this step with no new structure, and the storage layer only gains a generic
-step. Two things are to be measured before it is built: whole searches, to
-confirm the saving reaches the latency, and codes read from a disk rather
-than the page cache.
+Matches only (Part 4a) looked like the change worth making, but measured in
+whole searches it saves nothing at the default probe with the codes in
+memory, and from a disk it helps at 64 postings and hurts at 256. It is not
+built either.
 
 One case is not measured, and it is where the bitmap could still earn its
 keep: a large store with a topic-linked predicate too broad for the exact
 path. A predicate matching 300,000 documents of a 1M-document store, packed
 into one region, would cost the exact path about 170 ms. An off-topic search
-could read up to the 4,096-posting ceiling. With matches only, an empty
-posting still costs its keys, about 3.3 µs, so 4,096 empty postings cost
-about 14 ms, against about 1 ms with a bitmap. A store of that size would
+could read up to the 4,096-posting ceiling. Read as today, an empty posting
+costs its keys and codes, about 6 µs (Part 4), so 4,096 empty postings cost
+about 24 ms, against about 1 ms with a bitmap. A store of that size would
 need its own measurement first.
 
 ### Two ideas ruled out
@@ -1288,46 +1350,45 @@ request can override all three. The search strategies' types are in
    checks are not built, for the reasons given under *Decisions*.
 5. Part 5: where an inline search's matches sit, measured on FiQA. The
    per-posting bitmap is not built.
-6. Part 4a, reading only the matches' codes, once whole searches and codes
-   read from a disk are measured (decision 8).
+6. Part 4a, reading only the matches' codes: measured in whole searches,
+   warm and from a disk, and not built (decision 8).
 
 ## Decisions
 
-Part 2 is built with the proposed answer to questions 1, 2, 3 and 6, and the
-user chose question 5's: `adaptive` is the default. Part 3 is built with
-`auto` as the default `filter_strategy`, and with `filter_strategy` a store
-setting as well as a request override, so a store can opt out of the cost
-model. The measurements under each part's *Measured* can still revisit
-them.
+Each question the design raised, and how it was settled. The measurements
+under each part's *Measured* can still revisit them.
 
-1. **The target.** Widen until `first_pass_top_k` candidates are found
-   (built: the pool the store's settings ask for), or only until `top_k`
-   (cheaper, with a smaller pool for Pass 2 to rank)? The answer applies to
-   filtered and unfiltered searches alike.
-2. **The ceiling's default.** 4,096 postings (built: the largest
-   `max_probes` allowed), or a multiple of `max_probes`?
-3. **Reporting a short pool.** Only `probe.complete: false` in the response
-   (built), or also a warning log or header, as `degraded_fields` has?
-4. **Lazy document checks.** Settled without building them: with the
-   batched check they would save under 0.1 ms per search, and they would move
-   the check after scoring, which the pre-filter rule does not allow.
-5. **The default probe strategy.** Decided: `adaptive` (free where the
-   nearest postings already hold enough, a full pool where they do not).
+1. **The target.** A search widens until it has `first_pass_top_k`
+   candidates, the pool the store's settings ask for, rather than only
+   `top_k`, which would be cheaper but leave Pass 2 a smaller pool to rank.
+   This applies to filtered and unfiltered searches alike.
+2. **The ceiling's default.** 4,096 postings, the largest `max_probes`
+   allowed, rather than a multiple of `max_probes`.
+3. **Reporting a short pool.** The response's `probe.complete: false` alone,
+   with no warning log or header.
+4. **Lazy document checks.** Not built: with the batched check they would
+   save under 0.1 ms per search, and they would move the check after scoring,
+   which the pre-filter rule does not allow.
+5. **The default probe strategy.** `adaptive`, which costs nothing where the
+   nearest postings already hold enough and fills the pool where they do not.
    `fixed` bounds a search's cost by `max_probes` and is set per store.
-6. **Wave sizing.** A quarter of headroom over the estimate, and each wave at
-   least half of everything read so far (built), or other factors? The
-   sweep's wave counts can settle this.
-7. **Entries per hold of the row map's lock.** Decided: 128 (built), in
-   tasks cut at the floor's size, which cuts a write's tail wait three- to
-   fourfold at light search load for no measured search cost (4c). A tail
-   near 1 ms under a fully busy pool remains; only a row map read without a
-   lock would remove it.
-8. **Reading only the matches' codes (4a).** Proposed: build it, after
-   measuring whole searches and codes read from a disk. At 256 postings it
-   saves 0.24 to 0.34 ms of the read for predicates keeping a tenth of FiQA
-   or one or two topics. It does what a per-posting bitmap would do, saves
-   more than the bitmap's best of 0.13 ms, and needs no new structure
-   (Part 5).
+6. **Wave sizing.** Each wave allows a quarter of headroom over the estimate
+   and is at least half of everything read so far.
+7. **Entries per hold of the row map's lock.** 128, in tasks cut at the
+   floor's size, which cuts a write's tail wait three- to fourfold at light
+   search load for no measured search cost (4c). A tail near 1 ms under a
+   fully busy pool remains; only a row map read without a lock would remove
+   it.
+8. **Reading only the matches' codes (4a).** Not built. In whole searches on
+   FiQA at the default 256 postings it saves at most 0.07 ms with the codes
+   in memory and costs 1.0 to 1.6 ms with them read from a disk; it pays only
+   from a disk at 64 postings (0.9 to 2.0 ms). Worth measuring again only on
+   a store too large for memory, together with why today's read from a disk
+   costs no more at 256 postings than at 64.
+
+The planner's setting, `filter_strategy`, defaults to `auto` and is a store
+setting as well as a request override, so a store can opt out of the cost
+model.
 
 ## Prior art
 

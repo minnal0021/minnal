@@ -48,8 +48,10 @@
 //! writes wait for the row map while filtered searches read it
 //! ([`row_map_wait`]), and `MINNAL_BENCH_POSTING_MATCHES=1` where an inline
 //! search's matches sit among the postings it reads, and what reading each
-//! posting's keys before its codes would save ([`posting_matches`]); all three
-//! need `doc-store`.
+//! posting's keys before its codes would save ([`posting_matches`]), and
+//! `MINNAL_BENCH_WHOLE_SEARCH=1` whether reading only the matches' codes shows
+//! in a whole search, warm and (on a real disk) cold ([`whole_search`]); all
+//! four need `doc-store`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -80,6 +82,8 @@ mod inline_cost;
 mod posting_matches;
 #[cfg(feature = "doc-store")]
 mod row_map_wait;
+#[cfg(feature = "doc-store")]
+mod whole_search;
 
 const NS: &str = "bench";
 /// Documents indexed concurrently (quantisation + upsert).
@@ -1076,6 +1080,11 @@ async fn eval_frozen() {
         if env_or("MINNAL_BENCH_POSTING_MATCHES", "0") == "1" {
             let md = cost.posting_matches().await;
             std::fs::write(out_dir.join(format!("{stem}.posting_matches.md")), &md).unwrap();
+            eprintln!("\n{md}");
+        }
+        if env_or("MINNAL_BENCH_WHOLE_SEARCH", "0") == "1" {
+            let md = cost.whole_search(tmp.path()).await;
+            std::fs::write(out_dir.join(format!("{stem}.whole_search.md")), &md).unwrap();
             eprintln!("\n{md}");
         }
     }

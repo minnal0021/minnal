@@ -18,6 +18,10 @@
 //!    the check: what a per-posting match bitmap would read, without the cost
 //!    of the bitmap itself.
 //!
+//! Every way checks in a pass of its own, which a real search does not make
+//! (it checks inside the scoring), so this overstates what *matches only*
+//! saves; [`whole_search`](super::whole_search) times it in whole searches.
+//!
 //! The predicates run on a namespace of their own over the eval's keys, so the
 //! check goes through the row map, as in a `str`, `uuid` or `u128` store.
 //! *Spread* predicates keep every `k`-th document by row; *topic* predicates
@@ -55,9 +59,9 @@ const FEW: usize = 2;
 const CEILING: usize = crate::defaults::semantic_search::search_defaults::PROBE_CEILING as usize;
 
 /// A predicate, as the field index evaluates it.
-struct Predicate {
-    title: String,
-    query: String,
+pub(super) struct Predicate {
+    pub(super) title: String,
+    pub(super) query: String,
 }
 
 /// One predicate's tallies at one `max_probes`, summed over the queries.
@@ -82,21 +86,7 @@ impl InlineCost<'_> {
         let ns = self.matches_namespace(&live).await;
         let coordinator = self.db.coordinator_for_test();
         let sparse = coordinator.get_store_by_name(&sparse_vectors_ns(NS)).expect("sparse store");
-        let (_, by_size) = topics(self.frozen, self.deleted);
-        let mut predicates: Vec<Predicate> = KEEP_EVERY
-            .into_iter()
-            .map(|k| Predicate {
-                title: format!("Spread: 1 in {k} documents"),
-                query: format!("spread < {}", 40 / k),
-            })
-            .collect();
-        for set in TOPIC_SETS {
-            let chosen: Vec<String> = set.iter().filter_map(|&r| by_size.get(r)).map(usize::to_string).collect();
-            predicates.push(Predicate {
-                title: format!("Topic: {} of {} topics, by size rank {set:?}", chosen.len(), by_size.len()),
-                query: format!("topic IN ({})", chosen.join(", ")),
-            });
-        }
+        let predicates = self.predicates();
 
         let mut md = String::new();
         let _ = writeln!(
@@ -148,6 +138,29 @@ impl InlineCost<'_> {
             }
         }
         md
+    }
+
+    /// The predicates measured: *spread* ones keeping 1 document in each `k`
+    /// of [`KEEP_EVERY`], and *topic* ones keeping the topics of each of
+    /// [`TOPIC_SETS`], on [`matches_namespace`](Self::matches_namespace)'s
+    /// fields.
+    pub(super) fn predicates(&self) -> Vec<Predicate> {
+        let (_, by_size) = topics(self.frozen, self.deleted);
+        let mut predicates: Vec<Predicate> = KEEP_EVERY
+            .into_iter()
+            .map(|k| Predicate {
+                title: format!("Spread: 1 in {k} documents"),
+                query: format!("spread < {}", 40 / k),
+            })
+            .collect();
+        for set in TOPIC_SETS {
+            let chosen: Vec<String> = set.iter().filter_map(|&r| by_size.get(r)).map(usize::to_string).collect();
+            predicates.push(Predicate {
+                title: format!("Topic: {} of {} topics, by size rank {set:?}", chosen.len(), by_size.len()),
+                query: format!("topic IN ({})", chosen.join(", ")),
+            });
+        }
+        predicates
     }
 
     /// Every query's `auto` search of `filter` at `max_probes` = `n`, and the
@@ -271,7 +284,7 @@ impl InlineCost<'_> {
     /// A namespace holding every live document's key, with two `Int` fields:
     /// `spread` = the row mod 40 and `topic` = the document's topic. Its row
     /// ids come from a row map, as in a `str`, `uuid` or `u128` store.
-    async fn matches_namespace(&self, live: &[usize]) -> crate::namespace::NamespaceId {
+    pub(super) async fn matches_namespace(&self, live: &[usize]) -> crate::namespace::NamespaceId {
         let ns = self.db.namespace(MATCHES_NS.to_string()).await.expect("namespace");
         let coordinator = self.db.coordinator_for_test();
         for (name, byte) in [("spread", 0usize), ("topic", 1)] {
@@ -300,7 +313,7 @@ fn check_scan(filter: &RowFilter, scan: &SparseScan) -> usize {
 }
 
 /// Check every scanned key's document, and give each key's posting.
-fn check_keys(filter: &RowFilter, keys: &crate::storage::lsm::tree::PrefixScanKeys) -> (Vec<bool>, Vec<u32>) {
+pub(super) fn check_keys(filter: &RowFilter, keys: &crate::storage::lsm::tree::PrefixScanKeys) -> (Vec<bool>, Vec<u32>) {
     let decoded: Vec<(u32, &[u8])> = (0..keys.len())
         .map(|i| composite_key::decode(keys.key(i)).unwrap_or((u32::MAX, &[])))
         .collect();
@@ -310,7 +323,8 @@ fn check_keys(filter: &RowFilter, keys: &crate::storage::lsm::tree::PrefixScanKe
     (pass, decoded.into_iter().map(|(p, _)| p).collect())
 }
 
-fn check(filter: &RowFilter, docs: &[&[u8]], out: &mut [bool]) {
+/// Check `docs` as Pass 1 does: `CHECK_BATCH` at a time on the pool.
+pub(super) fn check(filter: &RowFilter, docs: &[&[u8]], out: &mut [bool]) {
     out.par_chunks_mut(CHECK_BATCH)
         .zip(docs.par_chunks(CHECK_BATCH))
         .for_each(|(out, ids)| filter.contains_each(ids, out));
