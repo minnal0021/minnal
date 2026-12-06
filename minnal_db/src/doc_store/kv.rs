@@ -249,7 +249,7 @@ impl DocStore {
             // keys while this search may still be scanning by the routing before it.
             let _epoch = ns.partition.read_epoch().await;
             let partition = ns.partition.snapshot();
-            let all = crate::semantic_search::service::search(
+            let outcome = crate::semantic_search::service::search_with_report(
                 &ns.config,
                 namespace,
                 &*partition,
@@ -261,7 +261,14 @@ impl DocStore {
             )
             .await?;
 
-            Ok(crate::doc_store::pagination::Page::from_vec(all, pagination))
+            Ok(
+                crate::doc_store::pagination::Page::from_vec(outcome.results, pagination).with_search_report(
+                    crate::doc_store::semantic_search::SearchReport {
+                        probe: Some(outcome.probe),
+                        filter: None,
+                    },
+                ),
+            )
         })
         .await
     }

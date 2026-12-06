@@ -3,7 +3,9 @@
 
 use super::support::*;
 use super::*;
+use crate::doc_store::schema::vector_settings::{FilterStrategy, ProbeStrategy};
 use crate::semantic_search::chunk_document;
+use crate::semantic_search::service::FilterPath;
 use crate::semantic_search::service::MAX_TRACE_TOP_K;
 
 /// A probe trace covers the window it is asked for, at absolute ranks: by
@@ -403,11 +405,14 @@ async fn a_model_or_dimension_the_server_lacks_is_rejected_on_create_and_enable(
     store.shutdown().await.unwrap();
 }
 
-/// A filtered search filters candidates *before* top-k selection (a
-/// pre-filter): with every document scored, it returns exactly the documents
-/// the predicate matches and no other. Run on a `u64` store (row ids from the
-/// key) and a `str` store (row ids from the row map), with more matches than
-/// the tests' key-set limit, so each tests its keys against the bitmap.
+/// A filtered search with fewer matches than `first_pass_top_k` takes the
+/// exact path, scoring every match: it returns exactly the documents the
+/// predicate matches and no other. With more, it searches the index, testing
+/// each candidate before scoring it (a pre-filter): every document is read
+/// here, so it returns `top_k` matches and nothing else. Run on a `u64` store
+/// (row ids from the key) and a `str` store (row ids from the row map), with
+/// more matches than the tests' key-set limit, so the exact path resolves keys
+/// from the bitmap and the inline path tests keys against it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_filtered_search_returns_exactly_the_matching_documents() {
     let (url, _seen) = spawn_text_service();
@@ -449,6 +454,143 @@ async fn a_filtered_search_returns_exactly_the_matching_documents() {
         want.sort();
         assert_eq!(got, want, "str keys: {str_keys}");
         assert!(page.degraded_fields.is_empty());
+
+        let inline = SearchSpec {
+            first_pass_top_k: Some(3),
+            top_k: Some(3),
+            ..SearchSpec::default()
+        };
+        let page = store
+            .search_semantic_filtered("g", "Doc one", "tag = 'a'", &inline, Pagination::new(1, 100))
+            .await
+            .unwrap();
+        assert_eq!(page.results.len(), 3, "str keys: {str_keys}");
+        assert!(page.results.iter().all(|r| want.contains(&r.document_id)), "str keys: {str_keys}");
         store.shutdown().await.unwrap();
     }
+}
+
+/// A partitioned store whose matches sit in several postings, searched
+/// reading one posting. With fewer matches than `first_pass_top_k` the search
+/// scores every match (the exact path) and finds them all, wherever they are
+/// filed. With more, it searches the index, skipping non-matches before
+/// scoring them (the inline path): it returns only matches; an adaptive probe
+/// reads on until it has `first_pass_top_k` of them, and a fixed one returns
+/// at most what its one posting held. Each page says which path it took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selective_predicate_finds_every_match_whatever_postings_are_read() {
+    let (url, _seen) = spawn_text_service();
+    let db_dir = TempDir::new().unwrap();
+    let store = open_with(db_dir.path(), |b| b.semantic_search(context(&url))).await;
+    let mut schema = semantic_schema("g", Some(spec(r#"{"embedding_dim":8,"maintenance":{"target_posting_size":16}}"#)));
+    schema.indices = vec![IndexSpec {
+        field: "tag".to_owned(),
+        index_type: IndexType::Str,
+    }];
+    store.create(schema).await.unwrap();
+    for i in 0..40u64 {
+        let tag = if i % 8 == 0 { "a" } else { "b" };
+        let text = format!("Doc {i} one. Doc {i} two. Doc {i} three. Doc {i} four. Doc {i} five. Doc {i} six.");
+        store
+            .put("g", DocId::U64(i), serde_json::json!({"text": text, "tag": tag}))
+            .await
+            .unwrap();
+    }
+    wait_for_empty_queue(&store).await;
+    store.sync_field_indexes().await.unwrap();
+    let partition = partition(&store, "g").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while partition.snapshot().postings() <= 2 {
+        assert!(std::time::Instant::now() < deadline, "the root posting was never split");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _quiet = partition.lock_maintenance().await;
+    let matches: Vec<Vec<u8>> = (0..40u64).filter(|i| i % 8 == 0).map(|i| i.to_be_bytes().to_vec()).collect();
+    let ids = |page: &Page<crate::semantic_search::index::vector_index::QueryResult>| {
+        let mut ids: Vec<Vec<u8>> = page.results.iter().map(|r| r.document_id.clone()).collect();
+        ids.sort();
+        ids
+    };
+
+    let one_posting = SearchSpec {
+        min_probes: Some(1),
+        max_probes: Some(1),
+        ..SearchSpec::default()
+    };
+    let exact = store
+        .search_semantic_filtered("g", "Doc one", "tag = 'a'", &one_posting, Pagination::new(1, 100))
+        .await
+        .unwrap();
+    assert_eq!(ids(&exact), matches, "the exact path finds every match");
+    assert!(exact.results.windows(2).all(|w| w[0].dot_product >= w[1].dot_product), "best first");
+    let report = exact.search.unwrap();
+    assert_eq!(report.probe, None, "the exact path reads no posting");
+    assert_eq!(
+        report.filter,
+        Some(crate::doc_store::FilterReport {
+            path: FilterPath::Exact,
+            matches: 5
+        })
+    );
+
+    // Five matches against a target of four: `auto` would score all five, so
+    // the inline path is asked for by name.
+    let inline = SearchSpec {
+        first_pass_top_k: Some(4),
+        top_k: Some(4),
+        filter_strategy: Some(FilterStrategy::Inline),
+        ..one_posting
+    };
+    let page = store
+        .search_semantic_filtered("g", "Doc one", "tag = 'a'", &inline, Pagination::new(1, 100))
+        .await
+        .unwrap();
+    assert_eq!(page.results.len(), 4, "an adaptive probe reads on until it has four matches");
+    assert!(ids(&page).iter().all(|id| matches.contains(id)), "the inline path returns only matches");
+    let report = page.search.unwrap();
+    assert_eq!(
+        report.filter,
+        Some(crate::doc_store::FilterReport {
+            path: FilterPath::Inline,
+            matches: 5
+        })
+    );
+    let probe = report.probe.unwrap();
+    assert!(probe.adaptive && probe.complete && probe.candidates >= 4, "{probe:?}");
+
+    // `exact` by name scores every match although they outnumber the target:
+    // the best four of the exact ranking.
+    let forced = SearchSpec {
+        filter_strategy: Some(FilterStrategy::Exact),
+        ..inline
+    };
+    let page = store
+        .search_semantic_filtered("g", "Doc one", "tag = 'a'", &forced, Pagination::new(1, 100))
+        .await
+        .unwrap();
+    let best: Vec<Vec<u8>> = exact.results.iter().take(4).map(|r| r.document_id.clone()).collect();
+    assert_eq!(page.results.iter().map(|r| r.document_id.clone()).collect::<Vec<_>>(), best);
+    let report = page.search.unwrap();
+    assert_eq!((report.probe, report.filter.map(|f| f.path)), (None, Some(FilterPath::Exact)));
+
+    let fixed = SearchSpec {
+        probe_strategy: Some(ProbeStrategy::Fixed),
+        ..inline
+    };
+    let page = store
+        .search_semantic_filtered("g", "Doc one", "tag = 'a'", &fixed, Pagination::new(1, 100))
+        .await
+        .unwrap();
+    assert!(page.results.len() <= 4);
+    assert!(ids(&page).iter().all(|id| matches.contains(id)), "the inline path returns only matches");
+    let probe = page.search.unwrap().probe.unwrap();
+    assert_eq!((probe.adaptive, probe.postings_read, probe.waves), (false, 1, 1));
+
+    let none = store
+        .search_semantic_filtered("g", "Doc one", "tag = 'zzz'", &SearchSpec::default(), Pagination::new(1, 100))
+        .await
+        .unwrap();
+    assert!(none.results.is_empty(), "no match, no result");
+    drop(_quiet);
+    store.shutdown().await.unwrap();
 }

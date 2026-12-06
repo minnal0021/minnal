@@ -194,6 +194,16 @@ impl AsyncDb {
             .map_err(|e| KVError::Io(std::io::Error::other(e)))?
     }
 
+    /// The keys of every document `filter` matches, sorted
+    /// ([`Database::matching_keys`](crate::db::database::Database::matching_keys)).
+    #[cfg(all(feature = "doc-store", feature = "semantic-search"))]
+    pub(crate) async fn matching_keys(&self, namespace_id: NamespaceId, filter: crate::db::indexing::row_filter::RowFilter) -> Result<Vec<Vec<u8>>> {
+        let db = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || db.inner.matching_keys(namespace_id, filter))
+            .await
+            .map_err(|e| KVError::Io(std::io::Error::other(e)))?
+    }
+
     /// Evaluate a query string against the active field indices of a namespace
     /// and return the `[offset, offset+limit)` window of matching keys, with
     /// the full match count (`total`) and any degraded fields. Only the window's

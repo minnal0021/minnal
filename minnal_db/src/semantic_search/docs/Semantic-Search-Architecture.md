@@ -179,7 +179,7 @@ For Pass 1, a document is stored as a set of **chunks**: one embedding per slidi
 The groups are called **postings**. Every chunk is in exactly one posting, and the chunks of one document can be in different postings. Each posting has a **centre**: a vector that stands for the middle of its group, kept in the store's centre table (`{ns}_ivf_centres`). The centres are used twice:
 
 - **To file a new chunk.** A new chunk goes to the posting whose centre is nearest to it.
-- **To search.** A search measures the distance from the query to every posting's centre and reads only the nearest postings: the `max_probes` nearest (default 256), or every posting in a store that has fewer.
+- **To search.** A search measures the distance from the query to every posting's centre and reads only the nearest postings: the `max_probes` nearest (default 256), or every posting in a store that has fewer, and more only when those hold too few documents (below).
 
 Reading a posting is a scan of one key prefix, the posting's id as 4 big-endian bytes, because its chunks are stored under `posting_id ‖ doc_id` keys in `{ns}_sparse_vector`. Each such key is an **entry**, and it holds all of one document's chunks in that posting. Search cost is counted in entries read.
 
@@ -196,6 +196,8 @@ The number of postings a search reads only bounds its work if postings stay abou
 §3.3 explains both.
 
 Finding the nearest centres is an exact scan of all of them; nothing is pruned or approximated. Its cost is T × C × D (query vectors × postings × dimensions). Production sends one query vector, so the cost is one pass over the centres: about 9 µs at 256 postings, growing linearly with their number. `min_probes` (default 1) is a floor for a request that lowers `max_probes`. The number of entries in each posting is kept exactly in memory: it is loaded from `{ns}_sparse_vector_meta` at startup and updated by every write.
+
+`max_probes` counts postings, but Pass 1 wants documents: `first_pass_top_k` of them, or of the documents a predicate matches. Postings holding long documents, a request that lowers `max_probes`, or a predicate whose matches are filed far from the query can leave the nearest `max_probes` postings with fewer. A store's `probe_strategy` decides what happens then. Under `adaptive` (the default) the search reads on, nearest first, until it has `first_pass_top_k` documents or has read `probe_ceiling` postings (default 4,096); under `fixed` it stops at `max_probes`. §4, *Reading on*, gives the rules. Where the nearest postings already hold enough, the two read the same postings.
 
 ### 3.2 Why each store grows its own partition
 
@@ -363,6 +365,9 @@ The settings fall into three groups: how large postings are (`target_posting_siz
 | `split_lambda_factor` | 100 | above 0 | Balanced 2-means: balance weight, λ ≤ 1 / (factor × samples) |
 | `search.max_probes` | 256 | 1–4,096 | Postings (clusters) Pass 1 reads: the nearest this many |
 | `search.min_probes` | 1 | 1–4,096, at most `max_probes` | Floor on the postings Pass 1 reads |
+| `search.probe_strategy` | `adaptive` | `adaptive`, `fixed` | Whether Pass 1 reads on past `max_probes` until it has `first_pass_top_k` documents |
+| `search.probe_ceiling` | 4,096 | `max_probes`–4,096 | The most postings an adaptive search reads |
+| `search.filter_strategy` | `auto` | `auto`, `exact`, `inline` | How a filtered search applies its predicate (*Predicate filtering*) |
 
 The `split_*` settings are the values of SPFresh's reference implementation (SPTAG); at the default target a posting being split holds far fewer than 1,000 chunks, so every chunk takes part in every iteration. Two server-only settings sit under `[semantic_search.maintenance]`: `threads` (default 2, 1–64: stores maintained at once) and `rebuild_threads` (default 2, 1 or 2: a rebuild's k-means threads).
 
@@ -477,8 +482,27 @@ Pass 2 only needs the candidates. It fetches their whole-document codes by docum
 2. **Choose the postings.** Pass 1 measures the distance from `q` to every active posting's centre and takes the `max_probes` nearest (§3.1).
 3. **Read them.** `scan_sparse_clusters_batch` reads every chosen posting in one call: the storage engine scans their 4-byte prefixes in parallel, by runs of neighbouring postings, and the value log reads each run of adjacent entries with one `pread`.
 4. **Score the chunks.** Holding a scoring permit (*Concurrency*, below), Pass 1 scores the entries in parallel. It splits the work by entries, not postings, because postings vary in size. For each entry it skips a document the filter rejects (*Predicate filtering*, below), estimates each chunk's dot product with `q` from its code, and keeps the entry's best chunk. Entries are scored where the scan left them, without copying.
-5. **Group by document.** A document's chunks can sit in several of the postings read. Pass 1 sorts the kept entries by document id and gives each document its best score (*ColBERT MaxSim*, below). It keeps the best `first_pass_top_k` documents, in no particular order, since Pass 2 reorders them. Then it releases its permit and drops the scanned data.
-6. **Rescore the candidates.** Pass 2 fetches every candidate's whole-document code in one batch read. Holding a permit again, it scores each against `q` in parallel and returns the best `top_k`, best first.
+5. **Group by document.** A document's chunks can sit in several of the postings read. Pass 1 sorts the kept entries by document id and gives each document its best score (*ColBERT MaxSim*, below), then releases its permit.
+6. **Read on, if short.** With an adaptive probe, if fewer than `first_pass_top_k` documents were found, Pass 1 reads the next-nearest postings and repeats steps 3 to 5 for them (*Reading on*, below).
+7. **Keep the best.** Pass 1 keeps `first_pass_top_k` documents, in no particular order, since Pass 2 reorders them, and drops the scanned data. Those with an entry in the `max_probes` nearest postings are kept first, then the best of the rest by Pass 1's score: a search that read further keeps every document a fixed probe would have handed to Pass 2, so reading on never makes its results worse by Pass 2's score.
+8. **Rescore the candidates.** Pass 2 fetches every candidate's whole-document code in one batch read. Holding a permit again, it scores each against `q` in parallel and returns the best `top_k`, best first.
+
+### Reading on (the adaptive probe)
+
+The first round of reading, a **wave**, is the `max_probes` postings a fixed probe reads. A search without a predicate counts every document it finds, and every entry is one document in one posting, so it can size its first wave before reading: it adds the next-nearest postings until their entry counts, held in memory, reach `first_pass_top_k`. A filtered search cannot count its matches ahead and starts with `max_probes`.
+
+After each wave the search counts the documents it has found (with a predicate, the matching ones) and stops if any of these holds:
+
+- it has `first_pass_top_k` of them;
+- it has read `probe_ceiling` postings;
+- it has read every posting;
+- with a predicate under `filter_strategy` `auto`: scoring every match would now cost less than reading on (*Predicate filtering*, below).
+
+Otherwise it reads another wave, sized from what it has seen. The documents found per entry read so far estimate how many more entries the missing documents need, and the wave asks for a quarter more than that. A wave is also never smaller than half of everything read so far, so the total at least grows by half each wave whatever the estimate says, and reaches the ceiling in a few waves. With nothing found yet, that half is the whole wave.
+
+A document with entries in several waves keeps its best chunk score from any of them. When the first wave is enough, which at the default settings it is for every unfiltered search on FiQA, the search reads exactly what a fixed probe reads and keeps its scores where the scan left them.
+
+Each wave's read is an `.await`, so the scoring permit is given back after each wave and taken again for the next. The routing epoch is held across all of them, so every wave sees the same postings. The response reports the outcome in `probe`: postings and entries read, waves, documents found, and `complete: false` when fewer than `first_pass_top_k` were found while unread postings could hold more. Design: `Filtered-Search-Design.md` → Part 2.
 
 ### ColBERT MaxSim aggregation (Pass 1)
 
@@ -512,6 +536,22 @@ A filtered semantic search (`POST /stores/{ns}/semantic-search/filtered`) combin
 
 Pass 1 applies `doc_filter` to each entry before scoring it, so a document that fails the test is never scored and never reaches Pass 2, which does not test it again. Because the test runs before the top `first_pass_top_k` are chosen, it is a **pre-filter**: a selective condition still gets up to `top_k` matching results, rather than whatever survives of an unfiltered top 100.
 
+Pass 1 still sees only the matches in the postings it reads, and a match whose chunks all lie elsewhere is never found. An adaptive probe counts only matches toward its target, so it reads on until it has found `first_pass_top_k` of them (*Reading on*, above). When the condition matches few documents, even reading on would read most of the store to find them. So the search can take the **exact path** (`service/exact.rs`) instead:
+
+1. The matches' keys are read from the test, sorted.
+2. Their whole-document codes are read by key, 2,048 at a time.
+3. Each is scored with Pass 2's estimator, and the best `top_k` are returned.
+
+It reads no posting, and it needs no routing epoch, since whole-document codes do not depend on the partition. Its result is the true top `top_k` of the matches under Pass 2's score.
+
+Which path a search takes depends on the condition's match count and the store's `filter_strategy` (`service/filter_plan.rs`):
+
+- A condition matching at most `first_pass_top_k` documents always takes the exact path: Pass 1 would have nothing to choose between.
+- Above that, `exact` and `inline` take that path. `auto`, the default, estimates both costs and takes the cheaper. The exact path costs a fixed time per match. The inline path costs a fixed time per entry read, and with the matches spread evenly it must read about `first_pass_top_k × entries ÷ matches` entries to find enough, at least `max_probes` postings' worth, plus a Pass 2 over `first_pass_top_k` candidates. So the exact path wins for rare conditions and the inline path for common ones.
+- An inline search under `auto` repeats the estimate between waves with the rate at which it actually found matches. When the matches turn out sparser near the query than the even spread assumed, and scoring every match has become the cheaper, it stops reading and takes the exact path; the response reports `inline_then_exact`.
+
+`Filtered-Search-Design.md` gives the design and the measured costs.
+
 How the test is built depends on how many documents match:
 
 - **Up to 10,000 matches:** they are turned into a set of document keys, the cheapest test per candidate.
@@ -519,7 +559,7 @@ How the test is built depends on how many documents match:
 
 ### Where a query's time goes
 
-Almost all of a warm query's time goes into Pass 1's scan: reading the chosen postings from the storage engine, reading their entries from the value log, then decoding and scoring them. Pass 2 is small and roughly fixed, because it rescores a capped number of candidates. So a search's latency follows the number of entries in the postings it reads, which `max_probes` caps, times the bytes per entry, which the Pass-1 width sets.
+Almost all of a warm query's time goes into Pass 1's scan: reading the chosen postings from the storage engine, reading their entries from the value log, then decoding and scoring them. Pass 2 is small and roughly fixed, because it rescores a capped number of candidates. So a search's latency follows the number of entries in the postings it reads, which `max_probes` caps (`probe_ceiling`, for an adaptive search that reads on), times the bytes per entry, which the Pass-1 width sets.
 
 On FiQA (57,638 documents, 173,000 chunks, about 960 postings) at the default of 256 postings, a search reads 28% of the entries and takes about 4.1 ms, not counting the embedding call. Its results are within 0.001 nDCG of reading every posting, at every cutoff from 10 to 100. Small postings that fit the store's own text are therefore the main lever on latency (§3.2).
 
@@ -722,6 +762,9 @@ A store's schema holds its `vector_index` settings. `[semantic_search.maintenanc
 | `quantisation` (other fields) | 8 bits, zero Pass-2 centre | Pass-2 width and centre, read-only; the rotation seed, fixed once set. |
 | `search.max_probes` | `256` | Pass 1 reads the nearest this many postings (every posting of a store with fewer). |
 | `search.min_probes` | `1` | Floor on postings read, for requests that lower `max_probes`. |
+| `search.probe_strategy` | `adaptive` | `adaptive`: read on past `max_probes` until Pass 1 has `first_pass_top_k` documents; `fixed`: stop at `max_probes`. |
+| `search.probe_ceiling` | `4096` | The most postings an adaptive search reads; at least `max_probes`. |
+| `search.filter_strategy` | `"auto"` | How a filtered search applies its predicate: by estimated cost, or always `exact` or `inline`. |
 | `search.first_pass_top_k` | `1000` | Candidates kept after Pass 1 for dense re-ranking. |
 | `search.top_k` | `100` | Results returned. |
 | `maintenance.*` | see §3.6 | How the store's partition splits, reassigns and merges. |

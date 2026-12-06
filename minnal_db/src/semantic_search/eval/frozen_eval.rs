@@ -41,6 +41,17 @@
 //! counters after every batch. `MINNAL_BENCH_PASS1_BITS` (1 | 2 | 4) sets the
 //! namespace's Pass-1 code width; the report adds where maintenance placed the
 //! chunks (*Placement*), after growing and, with a rebuild, after it.
+//! `MINNAL_BENCH_ADAPTIVE=1` then compares fixed and adaptive probes on the
+//! same index, with and without a predicate ([`adaptive`]).
+//! `MINNAL_BENCH_INLINE_COST=1` measures what an inline filtered search spends
+//! per entry ([`inline_cost`]), and `MINNAL_BENCH_ROW_MAP_WAIT=1` how long
+//! writes wait for the row map while filtered searches read it
+//! ([`row_map_wait`]), and `MINNAL_BENCH_POSTING_MATCHES=1` where an inline
+//! search's matches sit among the postings it reads, and what reading each
+//! posting's keys before its codes would save ([`posting_matches`]), and
+//! `MINNAL_BENCH_WHOLE_SEARCH=1` whether reading only the matches' codes shows
+//! in a whole search, warm and (on a real disk) cold ([`whole_search`]); all
+//! four need `doc-store`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -63,6 +74,16 @@ use crate::semantic_search::service::{DEFAULT_PROBE, SemanticSearchConfig, index
 use crate::semantic_search::vector_kv::{DbVectorStore, dense_vectors_ns, sparse_vectors_meta_ns, sparse_vectors_ns, upsert_vectors};
 use crate::semantic_search::{IvfLayout, ProbeSettings, select_probes};
 use crate::{AsyncDb, DbConfig};
+
+mod adaptive;
+#[cfg(feature = "doc-store")]
+mod inline_cost;
+#[cfg(feature = "doc-store")]
+mod posting_matches;
+#[cfg(feature = "doc-store")]
+mod row_map_wait;
+#[cfg(feature = "doc-store")]
+mod whole_search;
 
 const NS: &str = "bench";
 /// Documents indexed concurrently (quantisation + upsert).
@@ -1023,6 +1044,50 @@ async fn eval_frozen() {
     let md = render(&result);
     std::fs::write(out_dir.join(format!("{stem}.md")), &md).unwrap();
     eprintln!("\n{md}\n  written to {}", out_dir.join(format!("{stem}.{{json,md}}")).display());
+    if env_or("MINNAL_BENCH_ADAPTIVE", "0") == "1" {
+        let sweep = adaptive::Sweep {
+            config: &config,
+            ivf: &ivf,
+            store: &store,
+            frozen: &frozen,
+            qrels: &qrels,
+            deleted: &deleted,
+        };
+        let md = sweep.run().await;
+        std::fs::write(out_dir.join(format!("{stem}.adaptive.md")), &md).unwrap();
+        eprintln!("\n{md}");
+    }
+    #[cfg(feature = "doc-store")]
+    {
+        let cost = inline_cost::InlineCost {
+            db: &db,
+            config: &config,
+            ivf: &ivf,
+            store: &store,
+            frozen: &frozen,
+            deleted: &deleted,
+        };
+        if env_or("MINNAL_BENCH_INLINE_COST", "0") == "1" {
+            let md = cost.run().await;
+            std::fs::write(out_dir.join(format!("{stem}.inline_cost.md")), &md).unwrap();
+            eprintln!("\n{md}");
+        }
+        if env_or("MINNAL_BENCH_ROW_MAP_WAIT", "0") == "1" {
+            let md = cost.row_map_wait().await;
+            std::fs::write(out_dir.join(format!("{stem}.row_map_wait.md")), &md).unwrap();
+            eprintln!("\n{md}");
+        }
+        if env_or("MINNAL_BENCH_POSTING_MATCHES", "0") == "1" {
+            let md = cost.posting_matches().await;
+            std::fs::write(out_dir.join(format!("{stem}.posting_matches.md")), &md).unwrap();
+            eprintln!("\n{md}");
+        }
+        if env_or("MINNAL_BENCH_WHOLE_SEARCH", "0") == "1" {
+            let md = cost.whole_search(tmp.path()).await;
+            std::fs::write(out_dir.join(format!("{stem}.whole_search.md")), &md).unwrap();
+            eprintln!("\n{md}");
+        }
+    }
     db.shutdown().await.unwrap();
 }
 

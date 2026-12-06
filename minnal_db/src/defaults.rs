@@ -269,6 +269,23 @@ pub mod semantic_search {
         pub const FIRST_PASS_TOP_K: u32 = 1000;
         /// `top_k`: results a search returns.
         pub const TOP_K: u32 = 100;
+        /// `probe_strategy`: `"adaptive"` keeps reading postings past
+        /// `max_probes`, nearest first, until Pass 1 has `first_pass_top_k`
+        /// documents (matching ones, with a predicate) or reaches
+        /// `probe_ceiling`; `"fixed"` reads `max_probes` postings and stops.
+        /// Adaptive by default: it reads nothing extra when the nearest
+        /// `max_probes` postings already hold enough documents.
+        pub const PROBE_STRATEGY: &str = "adaptive";
+        /// `probe_ceiling`: the most postings an adaptive search reads (the
+        /// largest `max_probes` allowed).
+        pub const PROBE_CEILING: u32 = 4096;
+        /// `filter_strategy`: how a search with a predicate applies it.
+        /// `"auto"` scores every match when that is estimated cheaper than
+        /// reading the index for them, and switches to it mid-search when the
+        /// index holds the matches more sparsely than estimated; `"exact"`
+        /// always scores every match; `"inline"` always reads the index
+        /// (unless the matches number at most `first_pass_top_k`).
+        pub const FILTER_STRATEGY: &str = "auto";
     }
 }
 

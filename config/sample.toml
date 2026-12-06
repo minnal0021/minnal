@@ -448,8 +448,8 @@ embedding_service_url = "http://localhost:8001"
 # [semantic_search.search_defaults] — search settings a new store starts with
 #
 # Copied into a store's schema when it enables semantic search; a search
-# request can still override min_probes, max_probes, first_pass_top_k and
-# top_k.
+# request can still override min_probes, max_probes, first_pass_top_k,
+# top_k, probe_strategy, probe_ceiling and filter_strategy.
 # ---------------------------------------------------------------------------
 [semantic_search.search_defaults]
 
@@ -462,6 +462,24 @@ embedding_service_url = "http://localhost:8001"
 # Candidates Pass 1 hands to Pass 2, and results returned. Defaults: 1000, 100.
 # first_pass_top_k = 1000
 # top_k = 100
+
+# Whether a search may read past max_probes. "adaptive" keeps reading the
+# next-nearest postings until Pass 1 has first_pass_top_k documents (matching
+# ones, for a filtered search) or has read probe_ceiling postings; it reads
+# nothing extra when the nearest max_probes postings already hold enough.
+# "fixed" reads max_probes postings and stops. probe_ceiling is at least
+# max_probes. Defaults: "adaptive", 4096.
+# probe_strategy = "adaptive"
+# probe_ceiling = 4096
+
+# How a search with a predicate applies it. "auto" scores every matching
+# document directly when that is estimated cheaper than reading the index for
+# them, and switches to that mid-search when the index turns out to hold the
+# matches more sparsely than estimated. "exact" always scores every match;
+# "inline" always reads the index, checking the predicate on each candidate.
+# Either way, a predicate matching at most first_pass_top_k documents scores
+# every match. Default: "auto".
+# filter_strategy = "auto"
 
 # ---------------------------------------------------------------------------
 # [[semantic_search.supported_models]] — optional list of allowed models

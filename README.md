@@ -208,11 +208,11 @@ A third namespace, `{ns}_sparse_vector_meta`, records which postings hold each d
 
 **Pass 1 — Sparse (chunk codes):**
 1. The query text is embedded **once, whole** (or fetched from the `system_qemb_cache` TTL namespace; TTL configurable via `query_embedding_cache_ttl_secs`, default 1 day). Queries are not chunked — this one vector is used by both passes.
-2. The `max_probes` postings nearest the query vector by Euclidean distance are chosen (every posting, when the namespace has fewer).
+2. The `max_probes` postings nearest the query vector by Euclidean distance are chosen (every posting, when the namespace has fewer). Under the store's default `probe_strategy`, `adaptive`, a search whose nearest postings hold fewer than `first_pass_top_k` documents (or, with a predicate, matching documents) reads the next-nearest in further rounds until it has that many, up to `probe_ceiling` postings (default 4,096).
 3. All chunk-code entries for the probed postings are scanned from `{ns}_sparse_vector`.
 4. An optional attribute-predicate filter is applied per candidate (only in this pass) — non-matching documents are excluded.
 5. Candidates are scored with **ColBERT MaxSim** (see [Acknowledgements](#colbertv2)), which for the single query vector is each document's best-matching chunk: `max_j ⟨q, d_j⟩` across all probed postings.
-6. The top `first_pass_top_k` candidates (a store search setting, default 1,000) are retained.
+6. `first_pass_top_k` candidates (a store search setting, default 1,000) are retained: first those found in the `max_probes` nearest postings, then the best of the rest by their Pass 1 score.
 
 **Pass 2 — Dense (MultiBit):**
 1. MultiBit entries for all sparse candidates are fetched directly from `{ns}_dense_vector` by `doc_id` in one batch — a direct lookup per candidate, no posting scan.
@@ -220,6 +220,8 @@ A third namespace, `{ns}_sparse_vector_meta`, records which postings hold each d
 3. The top-K results are returned, sorted by estimated dot product (higher = more similar).
 
 The attribute-predicate filter is applied **only in Pass 1**. Pass 2 operates on the already-filtered candidate list.
+
+A predicate that matches at most `first_pass_top_k` documents skips the postings altogether: every match's MultiBit entry is fetched by `doc_id` and scored as in Pass 2, so a selective predicate gets its true best matches wherever their chunks are filed. Above that, the store's `filter_strategy` decides. Under the default, `auto`, the search estimates what each way would cost from the number of matches and the size of the index and takes the cheaper. An index search that finds the matches much sparser near the query than estimated stops and scores every match instead.
 
 #### RaBitQ Quantisation
 

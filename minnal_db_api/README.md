@@ -547,6 +547,8 @@ curl -X POST http://localhost:8080/stores \
 | `chunking.window_size`, `chunking.sliding_size` | 4, 2 (sentences per chunk, sentences between chunk starts) | no |
 | `quantisation.pass1_bits` | 1 (allowed: 1, 2, 4 bits per dimension of the chunk codes) | no |
 | `search.max_probes`, `min_probes`, `first_pass_top_k`, `top_k` | 256, 1, 1000, 100 | yes, with `update_vector_search` |
+| `search.probe_strategy`, `probe_ceiling` | `adaptive`, 4096 | yes, with `update_vector_search` |
+| `search.filter_strategy` | `auto` | yes, with `update_vector_search` |
 | `maintenance.*` | see the architecture doc | yes, with `update_vector_search` |
 
 Wider chunk codes make the first search pass rank its candidates better and
@@ -695,9 +697,13 @@ curl -X PATCH http://localhost:8080/stores/users/schema \
 # → 204 No Content
 ```
 
-`search` accepts `max_probes` (postings, or clusters, a search reads: its nearest
-this many), `min_probes` (a floor for requests that lower `max_probes`),
-`first_pass_top_k` and `top_k`;
+`search` accepts `max_probes` (postings, or clusters, a search reads first: its
+nearest this many), `min_probes` (a floor for requests that lower `max_probes`),
+`first_pass_top_k`, `top_k`, `probe_strategy` (`adaptive`: read on past
+`max_probes` until the first pass has `first_pass_top_k` documents; `fixed`:
+stop there), `probe_ceiling` (the most postings an adaptive search reads) and
+`filter_strategy` (how a filtered search applies its predicate: `auto`,
+`exact` or `inline`, below);
 `maintenance` accepts `target_posting_size`, `reassign_range`, `merge_ratio`,
 `skip_uncertain_moves`, `split_samples`, `split_init_trials`, `split_max_iters`
 and `split_lambda_factor`. What each one does, its default and its allowed range
@@ -965,7 +971,12 @@ Embed `query` and return the top-k most similar documents.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `query` | string | yes | Query text to embed and search |
-| `top_k` | integer | no | Maximum number of candidates to return (default: the server-side config value) |
+| `top_k` | integer | no | Maximum number of candidates to return (default: the store's `search.top_k`) |
+| `max_probes` | integer | no | Postings (clusters) the search reads first: its nearest this many, 1 to 4,096 (default: the store's `search.max_probes`) |
+| `min_probes` | integer | no | A floor on postings read, for a request that lowers `max_probes` (default: the store's) |
+| `first_pass_top_k` | integer | no | Candidates the first pass hands to the second, `top_k` to 10,000 (default: the store's) |
+| `probe_strategy` | string | no | `"adaptive"` reads on past `max_probes` until the first pass has `first_pass_top_k` documents; `"fixed"` stops at `max_probes` (default: the store's, `adaptive` unless set) |
+| `probe_ceiling` | integer | no | The most postings an adaptive search reads, `max_probes` to 4,096 (default: the store's) |
 | `page_size` | integer | no | Page size (default: 20). Also accepts `limit` as a query-param alias; `page_size` wins if both are given. |
 | `page_no` | integer | no | 1-based page number (default: 1) |
 
@@ -989,7 +1000,9 @@ Response — ranked highest-similarity first, plus the pagination envelope:
   ],
   "page_no": 1,
   "page_size": 20,
-  "total": 1
+  "total": 1,
+  "probe": {"strategy": "adaptive", "postings_read": 256, "entries_read": 25600,
+            "waves": 1, "candidates": 25210, "complete": true}
 }
 ```
 
@@ -999,6 +1012,26 @@ Response — ranked highest-similarity first, plus the pagination envelope:
 | `dot_product` | Estimated cosine similarity to the query (higher = more similar) |
 | `error_bound` | Theoretical max deviation of the estimate from the true dot product |
 | `document` | The stored document (never `null` — orphaned index entries are filtered out) |
+| `probe` | How far the search read the index (below) |
+
+The search reads the postings (clusters) nearest the query, then scores the
+documents it found there; `first_pass_top_k` of them go on to the final
+ranking. `probe` says how that went:
+
+| `probe` field | Meaning |
+|-------|---------|
+| `strategy` | `adaptive` or `fixed`, as resolved for this request |
+| `postings_read` | Postings read |
+| `entries_read` | Entries those postings held (an entry is one document's chunks in one posting) |
+| `waves` | Rounds of reading: 1 when the nearest `max_probes` postings held enough documents |
+| `candidates` | Documents found, before the best `first_pass_top_k` were kept |
+| `complete` | `false` when fewer than `first_pass_top_k` documents were found while unread postings could hold more: a `fixed` probe, or an adaptive one that reached `probe_ceiling` |
+
+An adaptive search whose nearest `max_probes` postings hold too few documents
+(long documents, or a request that lowers `max_probes`) reads the next-nearest
+postings, in rounds sized from what the earlier rounds found, until it has
+`first_pass_top_k` documents. When they already hold enough, it reads exactly
+what a fixed search reads.
 
 ---
 
@@ -1012,7 +1045,13 @@ eligible. The predicate uses the same [syntax](#predicate-syntax) as
 |-------|------|----------|-------------|
 | `query` | string | yes | Query text to embed and search |
 | `predicate` | string | yes | Index predicate candidates must satisfy |
-| `top_k` | integer | no | Maximum number of candidates to return (default: the server-side config value) |
+| `top_k` | integer | no | Maximum number of candidates to return (default: the store's `search.top_k`) |
+| `max_probes` | integer | no | Postings (clusters) the search reads first: its nearest this many, 1 to 4,096 (default: the store's `search.max_probes`) |
+| `min_probes` | integer | no | A floor on postings read, for a request that lowers `max_probes` (default: the store's) |
+| `first_pass_top_k` | integer | no | Candidates the first pass hands to the second, `top_k` to 10,000 (default: the store's) |
+| `probe_strategy` | string | no | `"adaptive"` reads on past `max_probes` until the first pass has `first_pass_top_k` documents; `"fixed"` stops at `max_probes` (default: the store's, `adaptive` unless set) |
+| `probe_ceiling` | integer | no | The most postings an adaptive search reads, `max_probes` to 4,096 (default: the store's) |
+| `filter_strategy` | string | no | `"auto"` chooses by estimated cost, `"exact"` scores every match, `"inline"` searches the index (default: the store's, `auto` unless set) |
 | `page_size` | integer | no | Page size (default: 20). `limit` query param is an alias. |
 | `page_no` | integer | no | 1-based page number (default: 1) |
 
@@ -1025,8 +1064,32 @@ curl -X POST http://localhost:8080/stores/profiles/semantic-search/filtered \
   }'
 ```
 
+A filtered search applies its predicate in one of two ways. The **exact**
+path scores every matching document directly by its whole-document
+embedding, so the results are the best matches there are, whatever postings
+they are filed in. The **inline** path searches the index and checks the
+predicate on each candidate it finds; an adaptive search counts only matching
+documents, so it reads on until it has `first_pass_top_k` matches, however
+far from the query they are filed.
+
+When the predicate matches at most the store's `first_pass_top_k` documents
+(default 1,000), the exact path is always taken. Above that, `filter_strategy`
+decides. Under `auto` (the default) the store estimates what each path would
+cost from the number of matches and the size of the index, and takes the
+cheaper. If an inline search then finds the matches much sparser near the
+query than estimated, it stops reading and scores every match instead.
+`exact` and `inline` take that path whatever it costs.
+
 The response has the same shape as the unfiltered endpoint, plus
-`degraded_fields` as in [`POST /stores/{ns}/query`](#post-storesnsquery).
+`degraded_fields` as in [`POST /stores/{ns}/query`](#post-storesnsquery), and
+`filter`, how the predicate was applied, for example
+`{"strategy": "exact", "matches": 12}`:
+
+| `strategy` | Meaning | `probe` |
+|---|---|---|
+| `exact` | every match was scored | `null`: no posting was read |
+| `inline` | the predicate was checked on each document the index search found | what the search read |
+| `inline_then_exact` | the index search found the matches too sparse and every match was scored instead | what the search read before it handed over |
 
 ---
 
@@ -1232,7 +1295,8 @@ Requires `semantic_search_enabled = true` and `value_type = str` on the KV store
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `query` | string | yes | Query text to embed and search |
-| `top_k` | integer | no | Maximum number of candidates to return (default: the server-side config value) |
+| `top_k` | integer | no | Maximum number of candidates to return (default: the store's `search.top_k`) |
+| `max_probes`, `min_probes`, `first_pass_top_k`, `probe_strategy`, `probe_ceiling` | | no | As for [document stores](#post-storesnssemantic-search) |
 | `page_size` | integer | no | Page size (default: 20). Also accepts `limit` as an alias (query param); `page_size` wins if both are given. |
 | `page_no` | integer | no | 1-based page number (default: 1) |
 
@@ -1256,7 +1320,9 @@ Response:
   ],
   "page_no": 1,
   "page_size": 20,
-  "total": 1
+  "total": 1,
+  "probe": {"strategy": "adaptive", "postings_read": 12, "entries_read": 1180,
+            "waves": 1, "candidates": 1180, "complete": true}
 }
 ```
 
@@ -1266,6 +1332,7 @@ Response:
 | `dot_product` | Estimated cosine similarity (higher = more similar) |
 | `error_bound` | Theoretical max deviation of the estimate from the true dot product |
 | `value` | The stored value. Keys deleted since they were indexed are left out of the results. |
+| `probe` | How far the search read the index, as for [document stores](#post-storesnssemantic-search) |
 
 ---
 
@@ -2586,7 +2653,7 @@ first. `baseline` is the store's own search of the query:
 
 | Field | Meaning |
 |---|---|
-| `n_probes` | Postings it probes: the store's `max_probes`, or all of a store with fewer |
+| `n_probes` | Postings it probed: the store's `max_probes` (all of a store with fewer), or more when its adaptive probe read on |
 | `top_k`, `results` | Results it returns at most, and returned |
 | `first_pass_top_k` | Candidates its Pass 1 handed to Pass 2 |
 | `lowest_pass2` | The Pass-2 score of its last result: what a document must beat to be returned; `null` with no results |

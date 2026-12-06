@@ -52,6 +52,8 @@ mod open;
 pub mod pagination;
 mod query;
 pub mod schema;
+#[cfg(feature = "semantic-search")]
+mod semantic_search;
 #[cfg(test)]
 mod tests;
 mod vector;
@@ -65,6 +67,8 @@ pub(crate) use self::lifecycle_locks::LifecycleLocks;
 pub use self::metrics::MetricsHistory;
 pub use self::open::DocStoreBuilder;
 #[cfg(feature = "semantic-search")]
+pub use self::semantic_search::{FilterReport, SearchReport};
+#[cfg(feature = "semantic-search")]
 pub use self::vector::VectorReindexOutcome;
 pub use self::vector::{ReindexStats, VecReindexProgress};
 pub(crate) use self::write_gate::{StoreWrites, WriteGuard};
@@ -72,6 +76,8 @@ pub use crate::namespace_lifecycle::{AuditEvent, AuditRecord, BuildStatus, JobRe
 pub(crate) use crate::namespace_lifecycle::{JobKey, MaintenanceStore};
 #[cfg(feature = "semantic-search")]
 pub use crate::semantic_search::context::{NamespaceSemantics, SemanticSearchContext};
+#[cfg(feature = "semantic-search")]
+pub use crate::semantic_search::service::ProbeReport;
 
 #[cfg(feature = "semantic-search")]
 pub(crate) use crate::semantic_search::workers::DocumentText;

@@ -158,6 +158,7 @@ pub async fn vector_recall_check(
         crate::routes::semantic_search::ProbeOverrides {
             min_probes: params.min_probes,
             max_probes: params.max_probes,
+            ..Default::default()
         },
         None,
     );

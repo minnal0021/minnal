@@ -154,6 +154,14 @@ pub struct SearchDefaultsSection {
     pub first_pass_top_k: u32,
     /// Results a search returns.
     pub top_k: u32,
+    /// `"adaptive"` or `"fixed"`: whether a search may read past
+    /// `max_probes` to find enough candidates.
+    pub probe_strategy: String,
+    /// The most postings an adaptive search reads.
+    pub probe_ceiling: u32,
+    /// `"auto"`, `"exact"` or `"inline"`: how a search with a predicate
+    /// applies it.
+    pub filter_strategy: String,
 }
 
 impl Default for SearchDefaultsSection {
@@ -164,6 +172,9 @@ impl Default for SearchDefaultsSection {
             max_probes: d::MAX_PROBES,
             first_pass_top_k: d::FIRST_PASS_TOP_K,
             top_k: d::TOP_K,
+            probe_strategy: d::PROBE_STRATEGY.to_owned(),
+            probe_ceiling: d::PROBE_CEILING,
+            filter_strategy: d::FILTER_STRATEGY.to_owned(),
         }
     }
 }
@@ -208,14 +219,28 @@ impl SemanticSearchSection {
             }
         }
         #[cfg(feature = "doc-store")]
-        self.index_defaults().validate().map_err(|e| format!("semantic_search: {e}"))?;
+        {
+            let name = &self.search_defaults.probe_strategy;
+            if crate::vector_index::vector_settings::ProbeStrategy::from_name(name).is_none() {
+                return Err(format!(
+                    "semantic_search.search_defaults.probe_strategy must be \"adaptive\" or \"fixed\", got \"{name}\""
+                ));
+            }
+            let name = &self.search_defaults.filter_strategy;
+            if crate::vector_index::vector_settings::FilterStrategy::from_name(name).is_none() {
+                return Err(format!(
+                    "semantic_search.search_defaults.filter_strategy must be \"auto\", \"exact\" or \"inline\", got \"{name}\""
+                ));
+            }
+            self.index_defaults().validate().map_err(|e| format!("semantic_search: {e}"))?;
+        }
         Ok(())
     }
 
     /// The values a namespace's vector-index settings start from.
     #[cfg(feature = "doc-store")]
     pub fn index_defaults(&self) -> crate::vector_index::vector_settings::IndexDefaults {
-        use crate::vector_index::vector_settings::{IndexDefaults, MaintenanceSettings, Ratio, SearchSettings};
+        use crate::vector_index::vector_settings::{FilterStrategy, IndexDefaults, MaintenanceSettings, ProbeStrategy, Ratio, SearchSettings};
         let m = &self.maintenance;
         let s = &self.search_defaults;
         IndexDefaults {
@@ -224,6 +249,10 @@ impl SemanticSearchSection {
                 max_probes: s.max_probes,
                 first_pass_top_k: s.first_pass_top_k,
                 top_k: s.top_k,
+                // Checked by `validate`; a config that skipped it gets the default.
+                probe_strategy: ProbeStrategy::from_name(&s.probe_strategy).unwrap_or_default(),
+                probe_ceiling: s.probe_ceiling,
+                filter_strategy: FilterStrategy::from_name(&s.filter_strategy).unwrap_or_default(),
             },
             maintenance: MaintenanceSettings {
                 target_posting_size: m.target_posting_size,

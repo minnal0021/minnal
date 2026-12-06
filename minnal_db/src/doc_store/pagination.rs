@@ -52,6 +52,10 @@ pub struct Page<T> {
     /// complete-looking result over an incomplete index would be a silent wrong
     /// answer.
     pub degraded_fields: Vec<String>,
+    /// How a semantic search answered: how far it read the index and, with a
+    /// predicate, which path it took. `None` for every other query.
+    #[cfg(feature = "semantic-search")]
+    pub search: Option<crate::doc_store::semantic_search::SearchReport>,
 }
 
 impl<T> Page<T> {
@@ -65,6 +69,8 @@ impl<T> Page<T> {
             page_size: pagination.page_size,
             total,
             degraded_fields: Vec::new(),
+            #[cfg(feature = "semantic-search")]
+            search: None,
         }
     }
 
@@ -76,6 +82,8 @@ impl<T> Page<T> {
             page_size: pagination.page_size,
             total,
             degraded_fields: Vec::new(),
+            #[cfg(feature = "semantic-search")]
+            search: None,
         }
     }
 
@@ -83,6 +91,13 @@ impl<T> Page<T> {
     /// field indices.
     pub fn with_degraded_fields(mut self, fields: Vec<String>) -> Self {
         self.degraded_fields = fields;
+        self
+    }
+
+    /// Record how the semantic search behind this page answered.
+    #[cfg(feature = "semantic-search")]
+    pub fn with_search_report(mut self, report: crate::doc_store::semantic_search::SearchReport) -> Self {
+        self.search = Some(report);
         self
     }
 }

@@ -222,6 +222,9 @@ fn build_report<'a>(cfg: &DocStoreApiConfig, raw: Option<&'a toml::Table>) -> Re
     r.add("semantic_search.search_defaults", "max_probes", q.max_probes);
     r.add("semantic_search.search_defaults", "first_pass_top_k", q.first_pass_top_k);
     r.add("semantic_search.search_defaults", "top_k", q.top_k);
+    r.add("semantic_search.search_defaults", "probe_strategy", &q.probe_strategy);
+    r.add("semantic_search.search_defaults", "probe_ceiling", q.probe_ceiling);
+    r.add("semantic_search.search_defaults", "filter_strategy", &q.filter_strategy);
 
     let v = &f.vector_index;
     r.add("vector_index", "retry_wait_secs", v.retry_wait_secs);

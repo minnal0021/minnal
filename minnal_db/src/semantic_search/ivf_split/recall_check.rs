@@ -37,7 +37,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::*;
-use crate::semantic_search::service::{SemanticSearchConfig, search};
+use crate::semantic_search::service::{SemanticSearchConfig, search, search_with_report};
 use crate::semantic_search::vector_kv::DbVectorStore;
 use crate::semantic_search::{IvfLayout, ProbeSettings, select_probes};
 
@@ -197,17 +197,13 @@ pub async fn recall_check(
         let ivf = handle.snapshot();
         entries = ivf.total_entries();
         postings = ivf.postings();
-        let (chosen, planned) = select_probes(&*ivf, std::slice::from_ref(q), &config.probe);
-        read_in_full &= chosen.len() >= postings;
-        read_share += planned as f64 / entries.max(1) as f64;
-        probes += chosen.len() as f64;
         let mut full = config.clone();
         full.probe = ProbeSettings::fixed(reference_probes(&*ivf, q, postings, entries));
         let (reference, reference_planned) = select_probes(&*ivf, std::slice::from_ref(q), &full.probe);
         reference_full &= reference.len() >= postings;
         reference_share += reference_planned as f64 / entries.max(1) as f64;
         let t = Instant::now();
-        let normal = search(
+        let normal = search_with_report(
             config,
             namespace,
             &*ivf,
@@ -219,6 +215,11 @@ pub async fn recall_check(
         )
         .await?;
         normal_s += t.elapsed().as_secs_f64();
+        // What the store's own search read, waves included.
+        read_in_full &= normal.probe.postings_read >= postings;
+        read_share += normal.probe.entries_read as f64 / entries.max(1) as f64;
+        probes += normal.probe.postings_read as f64;
+        let normal = normal.results;
         let t = Instant::now();
         let truth = search(
             &full,

@@ -189,6 +189,8 @@ pub struct KvSemanticSearchRequest {
     pub min_probes: Option<u32>,
     pub max_probes: Option<u32>,
     pub first_pass_top_k: Option<u32>,
+    pub probe_strategy: Option<minnal_db::doc_store::schema::vector_settings::ProbeStrategy>,
+    pub probe_ceiling: Option<u32>,
     #[serde(default)]
     pub page_size: Limit,
     #[serde(default = "default_page_no")]
@@ -233,6 +235,7 @@ pub async fn search_kv_semantic(
         .map_err(|e| AppError::from(e).with_ns(&ns))?;
 
     let total = page.total;
+    let probe = page.search.and_then(|r| r.probe);
     let results = hydrate_kv_results(page.results, key_type, &state, &ns).await?;
 
     Ok((
@@ -242,6 +245,7 @@ pub async fn search_kv_semantic(
             "page_no": pagination.page_no,
             "page_size": pagination.page_size,
             "total": total,
+            "probe": super::semantic_search::probe_json(probe),
         })),
     ))
 }
