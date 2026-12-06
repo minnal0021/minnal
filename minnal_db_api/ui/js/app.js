@@ -1924,14 +1924,15 @@ function renderKvSemanticResults(data, opts) {
   const results  = isPaginated ? data.results : data;
   const pageInfo = isPaginated ? data : null;
 
-  if (!results?.length) return '<div class="alert alert-info">No results</div>';
+  const report = renderSearchReport(data);
+  if (!results?.length) return report.short + '<div class="alert alert-info">No results</div>';
 
   state._semanticResults = results;
 
   const countLabel = pageInfo
     ? `${fmt(pageInfo.total)} result${pageInfo.total === 1 ? '' : 's'}`
     : `${results.length} result${results.length === 1 ? '' : 's'}`;
-  const header = `<div class="results-header"><span class="result-count">${countLabel}</span></div>`;
+  const header = report.short + `<div class="results-header"><span class="result-count">${countLabel}</span>${report.line}</div>`;
   const nav = renderPageNav(pageInfo, opts);
 
   const rows = results.map((r, i) => `
@@ -2101,6 +2102,46 @@ function renderCursorNav(scanId, nextCursor, count) {
     </div>`;
 }
 
+// How a semantic search reached its answer, from the response's `probe` (how
+// far it read the index) and, for a filtered search, `filter` (how it applied
+// the predicate). `probe` is null when the search read no posting: the exact
+// path, which scores every match directly. A short pool (`complete: false`)
+// gets a note of its own, unless the search then scored every match: the
+// results are the best of fewer candidates than the store asks Pass 1 for,
+// while postings it did not read could hold more.
+const FILTER_PATH_TIP = {
+  exact: 'Every matching document was scored directly; the index was not read.',
+  inline: 'The index was read, and the predicate checked on each chunk read.',
+  inline_then_exact: 'The index was read first, but the matches lay too sparsely near the query, so every matching document was scored directly instead.',
+};
+
+function renderSearchReport(data) {
+  const p = data?.probe, f = data?.filter;
+  const parts = [];
+  if (f) {
+    parts.push(`<span title="${esc(FILTER_PATH_TIP[f.strategy] ?? '')}">filter ${esc(f.strategy)}, ${fmt(f.matches)} match${f.matches === 1 ? '' : 'es'}</span>`);
+  }
+  if (p) {
+    const tip = `The ${p.strategy} probe read the ${fmt(p.postings_read)} nearest postings (clusters) in ${fmt(p.waves)} wave${p.waves === 1 ? '' : 's'}, `
+      + `${fmt(p.entries_read)} entries (one document's chunks in one posting), and found ${fmt(p.candidates)} candidate documents; `
+      + 'Pass 2 re-ranks the best first_pass_top_k of them. A second wave happens only when the nearest max_probes postings held too few.';
+    parts.push(`<span title="${esc(tip)}">read ${fmt(p.postings_read)} posting${p.postings_read === 1 ? '' : 's'} in ${fmt(p.waves)} wave${p.waves === 1 ? '' : 's'}, ${fmt(p.candidates)} candidate${p.candidates === 1 ? '' : 's'}</span>`);
+  }
+  const line = parts.length ? `<span class="result-count">${parts.join(' &nbsp;·&nbsp; ')}</span>` : '';
+  // After a switch to the exact path every match was scored, so a short read no longer matters.
+  const scoredAll = f && (f.strategy === 'exact' || f.strategy === 'inline_then_exact');
+  const short = p && p.complete === false && !scoredAll ? `
+    <div class="alert alert-info">
+      Pass 1 found ${fmt(p.candidates)} candidate${p.candidates === 1 ? '' : 's'}, fewer than the store's
+      <span class="text-mono">first_pass_top_k</span>, and stopped with postings left unread:
+      ${p.strategy === 'fixed'
+        ? 'the <span class="text-mono">fixed</span> probe strategy reads only <span class="text-mono">max_probes</span> postings.'
+        : 'it reached <span class="text-mono">probe_ceiling</span>.'}
+      Documents in the unread postings are missing from these results.
+    </div>` : '';
+  return { line, short };
+}
+
 // A query answer is only as complete as the indices it read. When the response
 // names degraded fields, the results may be MISSING rows — say so above them
 // rather than letting a short answer pass for a complete one. Only fields this
@@ -2200,9 +2241,14 @@ function renderSemanticResults(data, opts) {
   // Filtered search carries the same signal: a degraded predicate index means
   // the ANN candidates were filtered against a short allow-list, so a nearest
   // neighbour can be dropped even though its vector is perfectly healthy.
-  const degraded = renderDegradedBanner(data);
+  const report = renderSearchReport(data);
+  const degraded = renderDegradedBanner(data) + report.short;
+  const reportLine = report.line;
 
-  if (!results?.length) return degraded + '<div class="alert alert-info">No results</div>';
+  if (!results?.length) {
+    const reportHeader = reportLine ? `<div class="results-header"><span></span>${reportLine}</div>` : '';
+    return degraded + reportHeader + '<div class="alert alert-info">No results</div>';
+  }
 
   // Persist results so the popup callback can access them by index
   state._semanticResults = results;
@@ -2216,7 +2262,7 @@ function renderSemanticResults(data, opts) {
     ? `${fmt(pageInfo.total)} result${pageInfo.total === 1 ? '' : 's'}`
     : `${results.length} result${results.length===1?'':'s'}`;
   const header = `<div class="results-header">
-    <span class="result-count">${countLabel}</span></div>`;
+    <span class="result-count">${countLabel}</span>${reportLine}</div>`;
 
   const nav = renderPageNav(pageInfo, opts);
 

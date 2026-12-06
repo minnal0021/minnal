@@ -289,11 +289,13 @@ function guideVopsTrace() {
       it. It also runs the store's normal search for the same query and marks the documents that search returned.</p>
     <p><b>Terms.</b> A search scores in two passes. <b>Pass 1</b> scores every chunk code in the postings it reads, which
       is fast but approximate. <b>Pass 2</b> re-ranks the best Pass-1 candidates with a more precise whole-document code.
-      A search reads at most <code>max_probes</code> postings.</p>
+      A search first reads its nearest <code>max_probes</code> postings. Under the <code>adaptive</code> probe strategy (the
+      default) it reads the next-nearest in further waves when those hold too few candidates, up to
+      <code>probe_ceiling</code>; under <code>fixed</code> it stops there.</p>
     <p><b>Notes: how to use it.</b></p>
     <ul>
-      <li>Use it to see why a document is or is not found. If good matches sit in postings beyond
-        <code>max_probes</code>, the search never reads them: raise <code>max_probes</code> on the
+      <li>Use it to see why a document is or is not found. If good matches sit in postings past the dotted line, the
+        search did not read them for this query: raise <code>max_probes</code> on the
         ${vopsTabLink('settings', 'Settings')} sub-tab, or try a rebuild (${vopsTabLink('decision', 'Rebuild')}
         tab).</li>
       <li>The trace embeds its query as a search does, so it needs the embedding service unless the query was searched
@@ -324,9 +326,12 @@ function guideVopsSettings() {
       <li><b>Fixed for the store's life.</b> The embedding model and dimension, how documents are cut into chunks
         (window and slide), and the Pass-1 code width. They are chosen when semantic search is turned on. Changing them
         would leave existing documents indexed the old way.</li>
-      <li><b>Search defaults.</b> <code>max_probes</code> (postings a search reads at most), <code>min_probes</code>,
-        <code>first_pass_top_k</code> (candidates Pass 1 hands to Pass 2) and <code>top_k</code> (results returned). A
-        search request can override each one.</li>
+      <li><b>Search defaults.</b> <code>max_probes</code> (postings a search reads first), <code>min_probes</code>,
+        <code>first_pass_top_k</code> (candidates Pass 1 hands to Pass 2), <code>top_k</code> (results returned),
+        <code>probe_strategy</code> (<code>adaptive</code>: read on past <code>max_probes</code> when those postings hold
+        too few candidates; <code>fixed</code>: stop there), <code>probe_ceiling</code> (the most postings an adaptive
+        search reads) and <code>filter_strategy</code> (how a filtered search applies its predicate: <code>auto</code>,
+        <code>exact</code> or <code>inline</code>). A search request can override each one.</li>
       <li><b>Partition maintenance.</b> The target posting size, and the rules for splitting and merging postings.</li>
     </ul>
     <p><b>Notes.</b></p>

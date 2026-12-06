@@ -59,7 +59,7 @@ function renderVopsTrace() {
         title="Embeds the query as a search does, ranks every posting by distance from it, then scores every document in the chosen window of postings with the store's Pass-1 codes. Also runs the store's own search, for the score its last result has.">PROBE TRACE</span></div>
       <form class="pt-form" onsubmit="event.preventDefault(); runProbeTrace()">
         <input id="pt-query" class="pt-query" type="text" placeholder="Query text" value="${esc(ptrace.query)}" required>
-        <label class="pt-label" title="Probes are numbered by distance from the query: 1 is the nearest posting${postings != null ? `, ${postings} the farthest` : ''}. A window holds up to ${fmt(PT_MAX_WINDOW)} probes. The store probes ${searchTip} on a search.">
+        <label class="pt-label" title="Probes are numbered by distance from the query: 1 is the nearest posting${postings != null ? `, ${postings} the farthest` : ''}. A window holds up to ${fmt(PT_MAX_WINDOW)} probes. A search on the store first probes ${searchTip}, and under the adaptive probe strategy probes on only when those hold too few candidates.">
           Probes <input id="pt-from" type="number" min="1" ${maxAttr} value="${from}" oninput="probeTraceFromChanged()">
           to <input id="pt-to" type="number" min="1" ${maxAttr} value="${to}">
         </label>
@@ -81,7 +81,7 @@ function renderVopsTrace() {
         <span class="pt-store-note">
           <span title="Postings (clusters) the store's partition has, not counting retired ones. Probes are numbered 1 to ${fmt(d.active_postings)} by distance from the query.">${fmt(d.active_postings)} active postings</span>
           · <span title="Bits per dimension of the store's Pass-1 chunk codes (its pass1_bits: 1, 2 or 4). Fewer bits make Pass-1 scores rougher estimates.">${d.pass1_bits}-bit Pass-1 codes</span>
-          ${d.baseline ? `· <span title="Nearest postings the store's normal search reads (its max_probes, or every posting of a smaller store). The chart's dotted line marks where it stops; postings past it are never read by a search.">search probes ${fmt(d.baseline.n_probes)}</span>
+          ${d.baseline ? `· <span title="Postings the store's normal search read for this query: its nearest max_probes (or every posting of a smaller store) and, under the adaptive probe strategy, the next-nearest in further waves when those held too few candidates. The chart's dotted line marks where it stopped; postings past it were not read for this query.">search probes ${fmt(d.baseline.n_probes)}</span>
           · <span title="Results the comparison search returns at most, and the Pass-1 candidates it re-ranks to choose them (the store's first_pass_top_k, or top_k when that is more).">top_k ${fmt(d.baseline.top_k)} of ${fmt(d.baseline.first_pass_top_k)} candidates</span>` : ''}
         </span>
       </div>

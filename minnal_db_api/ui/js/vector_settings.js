@@ -47,6 +47,9 @@ const VSET_GROUPS = [
       { key: 'max_probes',            path: ['search', 'max_probes'],            type: 'int' },
       { key: 'first_pass_top_k',      path: ['search', 'first_pass_top_k'],      type: 'int' },
       { key: 'top_k',                 path: ['search', 'top_k'],                 type: 'int' },
+      { key: 'probe_strategy',        path: ['search', 'probe_strategy'],        type: 'choice', choices: ['adaptive', 'fixed'] },
+      { key: 'probe_ceiling',         path: ['search', 'probe_ceiling'],         type: 'int' },
+      { key: 'filter_strategy',       path: ['search', 'filter_strategy'],       type: 'choice', choices: ['auto', 'exact', 'inline'] },
     ],
   },
   {
@@ -156,10 +159,11 @@ function vsetInput(prefix, f, value, placeholder) {
       <option value="false" ${!value ? 'selected' : ''}>off</option></select>`;
   }
   if (f.type === 'choice') {
-    // Fixed fields are only set at enable time, so there is no current value to select.
-    return `<select id="${id}">
-      <option value="">default${placeholder != null ? ` (${placeholder})` : ''}</option>
-      ${f.choices.map(c => `<option value="${c}">${c}</option>`).join('')}</select>`;
+    // With no current value (enable time) the first option leaves the server's default.
+    const blank = value === undefined
+      ? `<option value="">default${placeholder != null ? ` (${placeholder})` : ''}</option>` : '';
+    return `<select id="${id}">${blank}
+      ${f.choices.map(c => `<option value="${c}" ${c === value ? 'selected' : ''}>${c}</option>`).join('')}</select>`;
   }
   const step = f.type === 'ratio' ? 'any' : '1';
   const kind = f.type === 'int' || f.type === 'ratio' ? `type="number" min="0" step="${step}"` : 'type="text"';
@@ -173,7 +177,8 @@ function vsetRead(prefix, f) {
   const raw = el.value.trim();
   if (raw === '') return undefined;
   if (f.type === 'bool') return raw === 'true';
-  if (f.type === 'int' || f.type === 'choice') return Number.parseInt(raw, 10);
+  if (f.type === 'choice') return typeof f.choices[0] === 'number' ? Number.parseInt(raw, 10) : raw;
+  if (f.type === 'int') return Number.parseInt(raw, 10);
   if (f.type === 'ratio') return Number.parseFloat(raw);
   return raw;
 }
