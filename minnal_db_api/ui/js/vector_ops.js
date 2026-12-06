@@ -115,7 +115,10 @@ const VTIP = {
   pass2_centre: 'Centre whole-document codes are encoded against ("zero": no partition centre, so they never drift).',
   rotation_seed: 'Seed of the random rotation codes and queries are computed in. Read-only.',
   min_probes: 'Floor on the postings (clusters) a search reads, for overrides that lower max_probes.',
-  max_probes: 'Postings (clusters) each search reads: its nearest this many, or every posting when the store has fewer. Changeable; overridable per request. Raising it is the remedy when a rebuild does not raise overlap.',
+  max_probes: 'Postings (clusters) a search reads first: its nearest this many, or every posting when the store has fewer. Under the adaptive probe strategy a search that finds too few candidates there reads on, up to probe_ceiling; under fixed it stops. Changeable; overridable per request. Raising it is the remedy when a rebuild does not raise overlap.',
+  probe_strategy: 'adaptive (default): read the nearest max_probes postings, then keep reading the next-nearest in waves until Pass 1 has first_pass_top_k documents (matching ones, for a filtered search) or has read probe_ceiling postings; nothing extra when the first max_probes hold enough. fixed: read max_probes postings and stop, which bounds a search\'s cost. Overridable per request.',
+  probe_ceiling: 'Most postings an adaptive search reads (at least max_probes, at most 4,096; default 4,096). Overridable per request.',
+  filter_strategy: 'How a filtered search applies its predicate. auto (default): score every matching document directly when that is estimated cheaper than reading the index, switching to it mid-search if the index holds the matches more sparsely than estimated. exact: always score every match. inline: always read the index, checking the predicate on each candidate. A predicate matching at most first_pass_top_k documents always scores every match. Overridable per request.',
   first_pass_top_k: 'Candidates Pass 1 hands to Pass 2 for re-ranking.',
   top_k: 'Results returned by default.',
   target_posting_size: 'Target posting size in chunks; split above 2 × target.',
@@ -140,7 +143,7 @@ const VTIP = {
   min_cached_queries: 'Fewer cached queries than this and the check uses stored chunks instead.',
   max_reference_entries: 'Most entries the check\'s reference search reads (its memory bound).',
   default_min_overlap: 'Default overlap@10 threshold of the recall check.',
-  clusters_read_per_search: 'Postings a search on this store reads now: max_probes, or every live posting when there are fewer.',
+  first_wave_postings: 'Postings a search on this store reads first: its nearest max_probes, or every live posting when there are fewer. Under the adaptive probe strategy a search reads more only when these hold too few candidates, up to probe_ceiling.',
 };
 
 const vt = (k) => VTIP[k] ?? '';
@@ -168,7 +171,7 @@ function semanticStores() {
 function vopsStore() { return semanticStores().find(s => s.namespace === vops.ns) ?? null; }
 function vopsSettings() { return vopsStore()?.vector_index ?? null; }
 
-/** Postings a search reads on this store now: max_probes, or all of them when fewer. */
+/** Postings a search reads first on this store now: max_probes, or all of them when fewer. */
 function effectiveProbes(settings, postings) {
   const s = settings?.search;
   if (!s) return null;
@@ -502,7 +505,7 @@ function decideRebuild(partition, history, settings) {
   }
   if (!latest) {
     return { level: 'unknown', short: 'Not measured', title: 'Not measured yet',
-      text: `Searches read ${probes && p.postings ? `${fmt(probes)} of this store's ${fmt(p.postings)} postings` : 'part of this store'}. Run a recall check (without a max_probes override) to see whether they miss results a full read would find.${allChecks.length ? ' Checks recorded so far used another max_probes, so they describe a different setting.' : ''}`,
+      text: `Searches read ${probes && p.postings ? `the nearest ${fmt(probes)} of this store's ${fmt(p.postings)} postings` : 'part of this store'}${settings?.search?.probe_strategy === 'adaptive' ? ', and more only when those hold too few candidates' : ''}. Run a recall check (without a max_probes override) to see whether they miss results a full read would find.${allChecks.length ? ' Checks recorded so far used another max_probes, so they describe a different setting.' : ''}`,
       steps: ['Run a recall check (below).', 'If its verdict is below_target, rebuild, then run the check again with the same seed.'] };
   }
   const d = latest.data;
@@ -614,9 +617,10 @@ function renderVopsDecision() {
       <p><b>When to run a rebuild.</b> Nothing starts a rebuild automatically: you decide when to run one. A rebuild is worth
         trying when all three of these are true:</p>
       <ul>
-        <li>Searches read only part of the store. Each search reads up to max_probes postings, so this is the case when the
-          store has more postings than max_probes. Right now, each search reads ${fmt(probes)} of this store's
-          ${fmt(p.postings)} postings.</li>
+        <li>Searches read only part of the store. Each search first reads its nearest max_probes postings, and under the
+          adaptive probe strategy reads on only when those hold too few candidates, so this is the case when the store has
+          more postings than max_probes. Right now, each search first reads ${fmt(probes)} of this store's
+          ${fmt(p.postings)} postings; the recall check reports how many it reads on average.</li>
         <li>A recall check at the store's own settings is below its threshold.</li>
         <li>The store's documents are indexed: its embedding queue (on the Overview tab) is empty or nearly empty, for example
           once a bulk load has finished. A rebuild fits its centres to the chunks stored at that moment.</li>
@@ -677,8 +681,8 @@ function renderVopsDecision() {
       <div class="vops-decision-text">${esc(dec.text)}</div>
       ${dec.steps.length ? `<ol class="vops-steps">${dec.steps.map(s => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}
       <div class="vops-evidence">
-        <span title="${esc(vt('clusters_read_per_search'))}">Reads ${fmt(probes)} of ${fmt(p.postings)} postings per search
-          (max_probes ${fmt(maxProbes)})</span>
+        <span title="${esc(vt('first_wave_postings'))}">Reads ${fmt(probes)} of ${fmt(p.postings)} postings first
+          (max_probes ${fmt(maxProbes)}, ${esc(settings?.search?.probe_strategy ?? 'adaptive')})</span>
         <span title="${esc(vt('overlap'))} Only checks at the store's own max_probes count here.">Last check at this setting: ${atSetting ? `${esc(atSetting.data.verdict)}, overlap@10 ${pct(ov10(atSetting.data))}, ${ago(atSetting.recorded_at_ms)}` : 'none'}</span>
         ${whatIf ? `<span title="A check run with another max_probes: what searches would lose reading that many postings. It does not describe the store as configured.">Last what-if: max_probes ${fmt(whatIf.data.max_probes)}, overlap@10 ${pct(ov10(whatIf.data))}, ${ago(whatIf.recorded_at_ms)}</span>` : ''}
         <span title="${esc(vt('rb_state'))}">Last rebuild: ${rebuildsDone()[0] ? ago(rebuildsDone()[0].recorded_at_ms) : 'none recorded'}</span>
@@ -1293,7 +1297,10 @@ function renderVopsSettings() {
             row('min_probes', se.min_probes, ds.min_probes, 'yes; per request'),
             row('max_probes', se.max_probes, ds.max_probes, 'yes; per request'),
             row('first_pass_top_k', se.first_pass_top_k, ds.first_pass_top_k, 'yes; per request'),
-            row('top_k', se.top_k, ds.top_k, 'yes; per request')])}
+            row('top_k', se.top_k, ds.top_k, 'yes; per request'),
+            row('probe_strategy', se.probe_strategy, ds.probe_strategy, 'yes; per request'),
+            row('probe_ceiling', se.probe_ceiling, ds.probe_ceiling, 'yes; per request'),
+            row('filter_strategy', se.filter_strategy, ds.filter_strategy, 'yes; per request')])}
           ${group('Partition maintenance', [
             row('target_posting_size', mt.target_posting_size, dm.target_posting_size, 'yes'),
             row('split_limit', p.split_limit, dm.split_limit, 'derived (2 × target)'),
@@ -1306,7 +1313,7 @@ function renderVopsSettings() {
             row('split_max_iters', mt.split_max_iters, dm.split_max_iters, 'yes'),
             row('split_lambda_factor', mt.split_lambda_factor, dm.split_lambda_factor, 'yes')])}
           ${group('Derived now', [
-            row('clusters_read_per_search', effectiveProbes(s, p.postings ?? 0), undefined, 'derived')])}
+            row('first_wave_postings', effectiveProbes(s, p.postings ?? 0), undefined, 'derived')])}
         </tbody>
       </table></div>
     </div>
