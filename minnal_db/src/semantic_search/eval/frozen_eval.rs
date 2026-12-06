@@ -46,7 +46,10 @@
 //! `MINNAL_BENCH_INLINE_COST=1` measures what an inline filtered search spends
 //! per entry ([`inline_cost`]), and `MINNAL_BENCH_ROW_MAP_WAIT=1` how long
 //! writes wait for the row map while filtered searches read it
-//! ([`row_map_wait`]); both need `doc-store`.
+//! ([`row_map_wait`]), and `MINNAL_BENCH_POSTING_MATCHES=1` where an inline
+//! search's matches sit among the postings it reads, and what reading each
+//! posting's keys before its codes would save ([`posting_matches`]); all three
+//! need `doc-store`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -73,6 +76,8 @@ use crate::{AsyncDb, DbConfig};
 mod adaptive;
 #[cfg(feature = "doc-store")]
 mod inline_cost;
+#[cfg(feature = "doc-store")]
+mod posting_matches;
 #[cfg(feature = "doc-store")]
 mod row_map_wait;
 
@@ -1066,6 +1071,11 @@ async fn eval_frozen() {
         if env_or("MINNAL_BENCH_ROW_MAP_WAIT", "0") == "1" {
             let md = cost.row_map_wait().await;
             std::fs::write(out_dir.join(format!("{stem}.row_map_wait.md")), &md).unwrap();
+            eprintln!("\n{md}");
+        }
+        if env_or("MINNAL_BENCH_POSTING_MATCHES", "0") == "1" {
+            let md = cost.posting_matches().await;
+            std::fs::write(out_dir.join(format!("{stem}.posting_matches.md")), &md).unwrap();
             eprintln!("\n{md}");
         }
     }

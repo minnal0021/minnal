@@ -5,8 +5,10 @@ its predicate matches at most `first_pass_top_k` documents, and above that
 when the planner estimates it cheaper than reading the index; every search,
 filtered or not, reads the index with the adaptive probe unless its store sets
 `probe_strategy` to `fixed`. Part 4 is measured: the predicate check is
-batched, and the other per-entry savings are not worth building. Part 5 is a
-proposal, and the open questions are listed under *Decisions*.
+batched, and reading only the matches' codes (4a) is measured to pay but not
+built yet. Part 5 is measured: a per-posting record of matches would save
+little on a store of FiQA's size, and is not built. The open questions are
+listed under *Decisions*.
 
 A filtered semantic search answers a question like "documents about mortgage
 refinancing whose `region` is `EU`". It has two halves. The **predicate**
@@ -33,8 +35,9 @@ parts:
    matches, and change its mind mid-search if the matches turn out to be
    somewhere else.
 4. **A cheaper check per entry** (measured; the batched check is built).
-5. **A per-posting record of matches**, so a search can skip parts of the
-   index that hold none, if measurement shows it matters.
+5. **Knowing where the matches are** (measured; nothing built): whether a
+   search can skip the parts of the index that hold no match, and what that
+   saves.
 
 Each part builds on the ones before it. One example store runs through all of
 them.
@@ -949,53 +952,71 @@ under a fully busy pool. It needs three changes to the row map:
 That is a sizeable change to `field_index`, for a wait that only writes to
 a store under heavy filtered-search load pay.
 
-### 4a. The code reads: not built
+### 4a. The code reads: read only the matches' codes (measured, not built)
 
-Skipping a non-match's code would save at most what reading the codes costs:
-0.63 ms of the 3.6 ms search at 256 postings, and only for the entries the
-predicate rejects. Two things cut that further:
+Pass 1 reads every entry's code before it checks the entry, so the code of
+an entry the predicate rejects is read for nothing. The search could instead
+read the posting's keys, check them, and then read only the matches' codes.
+
+Two things could make that a poor trade:
 
 - **Rare predicates rarely search inline.** The rejected share is large only
   for a rare predicate, and Part 3 sends a rare predicate to the exact path
   when that is cheaper. On FiQA a predicate searched inline matches more than
   about 4,600 documents, 8% of the store, so the most it rejects is about
   92%.
-- **Skipping breaks merged reads.** Codes are about 100 bytes, and codes
-  within 512 bytes are read together. At half the entries rejected, a
-  skipped code usually sits inside a merged read, so the bytes read barely
-  change. At 90% rejected, the kept codes lie about 1,000 bytes apart and
-  each becomes a read of its own: thousands of small reads in place of a few
-  large ones.
+- **Skipping could break merged reads.** Codes are about 100 bytes, and codes
+  within 512 bytes are read together. At 90% rejected, the kept codes lie
+  about 1,000 bytes apart, and each becomes a read of its own: thousands of
+  small reads in place of a few large ones.
 
-So 4a would save well under 0.6 ms at its best, with a risk of costing more
-at high rejection. It is not built. A store whose codes are read from disk
-rather than the page cache would change this, and would need measuring on
-its own.
+Part 5 measures it, as *matches only*, and it pays at every predicate tried.
+With the codes in the page cache, the small reads cost less than the codes
+they skip. At 256 postings, timed from the start of the read to the end of
+the check, it saves:
 
-## Part 5. Knowing where the matches are (if measurement calls for it)
+- 0.03 ms when the predicate keeps half the documents;
+- 0.24 to 0.34 ms, 15 to 22% of the read, when it keeps a tenth of them, or
+  one or two topics.
 
-### What it adds
+Not measured: codes read from a disk rather than the page cache, where each
+separate read can cost a seek. That needs its own run before 4a is built.
+
+## Part 5. Knowing where the matches are (measured; nothing built)
+
+### The question
 
 Parts 1 to 3 decide how much to read. They cannot avoid reading a posting
 that holds no matches, and a posting holding a single match is still read
-whole.
+whole. Knowing where the matches are, before paying for a posting, would fix
+both.
 
-A **per-posting match bitmap** would fix both. Each posting would keep a
-bitmap of the documents with chunks in it. Before reading a posting, a search
-intersects that bitmap with the predicate's matches, and then:
+There are two places that knowledge can come from:
 
-- **skips a posting with no matches**, without reading it;
-- **reads a posting with a few matches by key**: the intersection names the
-  matching documents, so the search reads only their entries;
-- **sizes waves from exact match counts**, instead of a measured rate.
+- **A per-posting match bitmap**, kept beside each posting: the documents
+  with chunks in it. A search intersects it with the predicate's matches
+  before reading anything. It is described at the end of this part. Its cost
+  is coupling: the vector index would depend on the field index's row ids.
+- **The posting's own keys.** Reading a posting takes two steps (Part 4):
+  the keys, then the codes. A key is the posting's id followed by a
+  document's id, so once the keys are read, the search knows which documents
+  the posting holds and can check them before reading any code. Nothing is
+  stored, so nothing has to be kept correct. The storage layer needs only a
+  generic step that reads the codes of the keys a caller keeps
+  (`KVStore::read_scanned_values`); it never learns what a predicate is.
 
-### Why it is not in the first build
+Using the keys, a search can choose what to read in two ways. **Keys first,
+by posting** reads the codes of every posting that holds at least one match
+and skips the rest. Since a posting's codes usually lie together, the merged
+reads stay as they are. **Matches only** reads just the matches' codes, which
+is Part 4a.
 
-The gain is small exactly where the planner runs inline searches.
+### How the matches sit
 
-Take a predicate unrelated to the documents' topics that matches a share `s`
-of the store. A posting holds about 100 documents, so the chance it holds no
-match is about `(1 − s)¹⁰⁰`:
+How many of the postings an inline search reads hold no match decides what
+any of these can save. For a predicate unrelated to the documents' topics
+that matches a share `s` of the store, a posting of about 100 documents holds
+no match with chance about `(1 − s)¹⁰⁰`:
 
 | Share of documents matched | Postings with no match |
 |---:|---:|
@@ -1005,21 +1026,142 @@ match is about `(1 − s)¹⁰⁰`:
 | 6% | 0.2% |
 | 10% | about 0 |
 
-Predicates below the crossover take the exact path: below about 6% on FiQA,
-or 1.4% on a store of 1M documents. So an inline search on such a predicate
-finds a match in nearly every posting, and there is little to skip.
+The planner sends a predicate matching fewer than about 4,600 documents, 8%
+of FiQA, to the exact path. So a spread predicate searched inline matches
+more than that, and finds a match in nearly every posting. A
+**topic-linked** predicate, such as `category = 'sports'` with a finance
+query, is the case that could differ: its matches crowd into some regions of
+the store and leave others empty.
 
-Reading by key helps a little more, but not clearly. A read by key costs
-about 1 µs, against about 0.1 µs per entry scanned, so reading a posting's
-matches by key beats scanning it only while the posting holds fewer than
-about 10 of them. That is the edge of the inline range, not its middle.
+The frozen eval measures both (`MINNAL_BENCH_POSTING_MATCHES=1`,
+`eval/frozen_eval/posting_matches.rs`). It uses FiQA, 57,600 documents in 981
+postings, with gemma, 1-bit codes, one client, on tmpfs. Two kinds of
+predicate are built on a namespace of their own over the eval's keys, so the
+check goes through the row map:
 
-The bitmap earns its keep on a **topic-linked** predicate, such as
-`category = 'sports'` with a finance query. Its matches crowd into some
-regions of the store and leave others empty. How often such searches run
-inline, and how many empty postings they read, is what the sweep measures.
+- **spread**: keep 1 document in `k` by row;
+- **topic**: give every document the topic of the nearest of 40 evenly spaced
+  documents, by whole-document embedding, then keep the largest topic, the
+  two largest, or the third largest.
 
-### Keeping it correct
+Every one of the 648 queries runs each predicate as the doc store's `auto`
+strategy does, with the adaptive probe: the planner's path, then the inline
+search, which can hand over to the exact path. The postings an inline search
+read are then examined. The waves read postings nearest first, so they are
+the nearest postings, as many as the search reported.
+
+| Predicate | Matches | max_probes | Postings read | With no match | With 1 or 2 | Entries in postings with no match |
+|---|--:|--:|--:|--:|--:|--:|
+| 1 in 2 | 28,800 | 64 | 64 | 0% | 0% | 0% |
+| 1 in 2 | 28,800 | 256 | 256 | 0% | 0% | 0% |
+| 1 in 10 | 5,760 | 64 | 132 | 0.1% | 2.0% | 0% |
+| 1 in 10 | 5,760 | 256 | 256 | 0.1% | 1.9% | 0% |
+| Two largest topics | 10,816 | 64 | 87 | 5.2% | 8.8% | 4.3% |
+| Two largest topics | 10,816 | 256 | 256 | 3.9% | 8.0% | 3.4% |
+| Largest topic | 6,674 | 64 | 131 | 10.3% | 15.1% | 9.0% |
+| Largest topic | 6,674 | 256 | 256 | 8.4% | 14.4% | 7.4% |
+
+Where more postings were read than `max_probes`, the adaptive probe read on
+until it had 1,000 matching documents. The other two predicates, 1 in 40
+(1,440 matches) and the third-largest topic (3,775), took the exact path for
+every query and read no postings. The inline searches handed over only 3
+times in 648, for the largest topic at 64 postings.
+
+Even the topic predicates leave few postings empty: at most a tenth of those
+read, holding at most 9% of the entries. A query far from the topic reads its
+nearest postings first, which hold few matches, and the waves then read on
+into postings that hold many. A predicate narrow enough to leave most of its
+reading empty takes the exact path.
+
+### Three ways to read, compared
+
+For every inline search, the eval reads the postings it read again, in four
+ways, each timed from the scan to the end of the check:
+
+1. **today**: every posting's keys and codes, then the check;
+2. **keys first, by posting**: the keys, the check, then the codes of the
+   postings holding a match;
+3. **matches only**: the keys, the check, then the matches' codes;
+4. **bitmap bound**: the keys and codes of the postings holding a match, then
+   the check. This is what a per-posting bitmap would read, leaving out the
+   cost of the bitmap itself, so no bitmap can do better.
+
+Scoring is left out: only matches are scored, and every way finds the same
+matches. The four run in an order that changes from query to query, so none
+always runs first. The table gives the mean per inline search, in ms. Two
+runs agreed within 0.05 ms.
+
+| Predicate | max_probes | Today | Keys first, by posting | Matches only | Bitmap bound |
+|---|--:|--:|--:|--:|--:|
+| 1 in 2 | 64 | 0.62 | 0.63 | 0.57 | 0.58 |
+| 1 in 2 | 256 | 1.55 | 1.60 | 1.52 | 1.51 |
+| 1 in 10 | 64 | 0.98 | 0.99 | 0.76 | 0.95 |
+| 1 in 10 | 256 | 1.55 | 1.59 | 1.21 | 1.53 |
+| Two largest topics | 64 | 0.74 | 0.75 | 0.64 | 0.70 |
+| Two largest topics | 256 | 1.56 | 1.56 | 1.32 | 1.47 |
+| Largest topic | 64 | 0.98 | 0.97 | 0.77 | 0.89 |
+| Largest topic | 256 | 1.55 | 1.54 | 1.22 | 1.42 |
+
+Three findings:
+
+- **A bitmap would save at most 0.13 ms**, about 8% of this step, for the
+  largest topic at 256 postings, and less everywhere else. The postings it
+  skips are too few to matter.
+- **Keys first, by posting, saves nothing.** It skips the codes of the same
+  few postings, and splitting the read into two steps costs about as much as
+  that saves.
+- **Matches only saves the most**: 0.03 to 0.05 ms when half the documents
+  match, and 0.10 to 0.34 ms, 10 to 22%, for the other predicates. It
+  skips every rejected code, in empty postings and full ones alike, so it
+  covers both of the bitmap's aims: a posting with no match costs only its
+  keys, and a posting with one match reads one code. The merged reads it
+  breaks cost less than the codes it skips, with the codes in the page cache.
+
+### What follows
+
+The bitmap is not worth building for FiQA-sized stores. Its best saving is
+0.13 ms of a search of about 3.5 ms, and it would tie the vector index to the
+field index, add work to every chunk write and need the correctness rules
+below.
+
+Matches only (Part 4a) is the change worth making. It saves up to 22% of
+this step with no new structure, and the storage layer only gains a generic
+step. Two things are to be measured before it is built: whole searches, to
+confirm the saving reaches the latency, and codes read from a disk rather
+than the page cache.
+
+One case is not measured, and it is where the bitmap could still earn its
+keep: a large store with a topic-linked predicate too broad for the exact
+path. A predicate matching 300,000 documents of a 1M-document store, packed
+into one region, would cost the exact path about 170 ms. An off-topic search
+could read up to the 4,096-posting ceiling. With matches only, an empty
+posting still costs its keys, about 3.3 µs, so 4,096 empty postings cost
+about 14 ms, against about 1 ms with a bitmap. A store of that size would
+need its own measurement first.
+
+### Two ideas ruled out
+
+- **Per-posting fingerprints of document keys.** Each posting could keep
+  short hashes of its documents' keys, avoiding row ids. But a search would
+  first have to turn every match into a key and hash it, about 0.1 µs per
+  match, or about 5 ms for 50,000 matches. A short fingerprint is also too
+  coarse: at the sizes searched inline, a 16-bit one lets almost every
+  posting through.
+- **Remembering which postings were empty for a predicate.** A later search
+  with the same predicate could skip them. But any write could put a match
+  into a skipped posting, which the search would then miss with no error,
+  unless every write cleared what was remembered.
+
+### The per-posting match bitmap (not built)
+
+Each posting would keep a bitmap of the documents with chunks in it. Before
+reading a posting, a search intersects that bitmap with the predicate's
+matches, and then:
+
+- **skips a posting with no matches**, without reading it;
+- **reads a posting with a few matches by key**: the intersection names the
+  matching documents, so the search reads only their entries;
+- **sizes waves from exact match counts**, instead of a measured rate.
 
 A bitmap that misses a document makes the search skip a match, with no error:
 a silent wrong answer. A bitmap with an extra document costs only a wasted
@@ -1039,8 +1181,7 @@ in the posting, and that is much easier to keep right:
 Memory is small, about 2 to 3 bytes per entry, or about 9 MB for 3M entries.
 The real cost is coupling: the vector index would depend on the field index's
 row map, and in `str`, `uuid` and `u128` stores every chunk write would need
-its document's row id. Build it only if the sweep shows inline searches
-reading many postings that hold no match.
+its document's row id.
 
 ## Where the code goes
 
@@ -1143,11 +1284,12 @@ request can override all three. The search strategies' types are in
 3. Part 3: the planner, the `filter_strategy` setting and the switch to the
    exact path mid-search, with its cost constants from the frozen eval's
    FiQA sweep. Built.
-4. Part 4: the per-entry costs measured; the batched check built (4b).
-   Skipping code reads (4a) and lazy checks are not built, for the reasons
-   given there.
-5. Part 5, only if the sweep shows inline searches reading many postings that
-   hold no match.
+4. Part 4: the per-entry costs measured; the batched check built (4b). Lazy
+   checks are not built, for the reasons given under *Decisions*.
+5. Part 5: where an inline search's matches sit, measured on FiQA. The
+   per-posting bitmap is not built.
+6. Part 4a, reading only the matches' codes, once whole searches and codes
+   read from a disk are measured (decision 8).
 
 ## Decisions
 
@@ -1180,6 +1322,12 @@ them.
    fourfold at light search load for no measured search cost (4c). A tail
    near 1 ms under a fully busy pool remains; only a row map read without a
    lock would remove it.
+8. **Reading only the matches' codes (4a).** Proposed: build it, after
+   measuring whole searches and codes read from a disk. At 256 postings it
+   saves 0.24 to 0.34 ms of the read for predicates keeping a tenth of FiQA
+   or one or two topics. It does what a per-posting bitmap would do, saves
+   more than the bitmap's best of 0.13 ms, and needs no new structure
+   (Part 5).
 
 ## Prior art
 

@@ -309,15 +309,22 @@ impl KVStore {
     /// Collects every live `(key, pointer)` for the whole prefix set in one
     /// `LSMTree::scan_prefixes` call (one pass per layer, not one per prefix), then
     /// resolves the pointers against the value log with one scoped thread per bucket,
-    /// each reading its values into one buffer. Each value is its own `pread` (in
-    /// key order, not file order); the reads are not coalesced, so the syscall count
-    /// equals the number of entries. Keys whose segment GC reclaimed mid-scan are
-    /// re-resolved through [`get`](Self::get).
+    /// each reading its values into one buffer, with values lying up to
+    /// `MERGED_READ_MAX_GAP` bytes apart read by one `pread`. Keys whose segment GC
+    /// reclaimed mid-scan are re-resolved through [`get`](Self::get).
     ///
     /// Keys shorter than 4 bytes are skipped.
     pub fn scan_prefixes_batch(&self, prefix_ids: &[u32]) -> Result<PrefixScan> {
         let prefix_id_set: std::collections::HashSet<u32> = prefix_ids.iter().copied().collect();
         let keys = self.lsm.scan_prefixes(&prefix_id_set)?;
+        self.read_scanned_values(keys, |_| true)
+    }
+
+    /// The second half of [`scan_prefixes_batch`](Self::scan_prefixes_batch):
+    /// read the values of the scanned keys `keep` accepts (by index in `keys`),
+    /// so a caller can look at the keys first and skip values it will not use.
+    /// Skipped keys are left out of the result.
+    pub(crate) fn read_scanned_values(&self, keys: PrefixScanKeys, keep: impl Fn(usize) -> bool) -> Result<PrefixScan> {
         if keys.is_empty() {
             return Ok(PrefixScan::default());
         }
@@ -325,7 +332,7 @@ impl KVStore {
         let num_buckets = self.value_log.num_buckets();
         let mut bucket_work: Vec<Vec<(usize, ValueLocation)>> = (0..num_buckets).map(|_| Vec::new()).collect();
         for i in 0..keys.len() {
-            if keys.key(i).len() < 4 {
+            if keys.key(i).len() < 4 || !keep(i) {
                 continue;
             }
             if let Some(pointer) = decode_sharded_pointer(keys.pointer(i)) {

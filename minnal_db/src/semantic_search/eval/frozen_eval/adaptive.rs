@@ -51,7 +51,7 @@ const KEEP_EVERY: [usize; 5] = [2, 5, 10, 20, 40];
 /// Topics documents are assigned to for the topic predicates.
 const TOPICS: usize = 40;
 /// Topic predicates: the topics each keeps, by rank in size from the largest.
-const TOPIC_SETS: [&[usize]; 3] = [&[0, 1], &[0], &[2]];
+pub(super) const TOPIC_SETS: [&[usize]; 3] = [&[0, 1], &[0], &[2]];
 
 /// A predicate over the eval's documents: which rows it keeps.
 struct Predicate {
@@ -173,24 +173,12 @@ impl Sweep<'_> {
                 keeps: (0..self.deleted.len()).map(|d| d % k == 0 && live(d)).collect(),
             })
             .collect();
-        // Each document's topic: the nearest of TOPICS evenly spaced live
-        // documents' whole-document embeddings.
         let n = self.deleted.len();
-        let centres: Vec<usize> = (0..TOPICS).map(|t| t * n / TOPICS).filter(|&d| live(d)).collect();
-        let topic: Vec<usize> = (0..n)
-            .map(|d| {
-                let v = self.frozen.dense(d);
-                (0..centres.len())
-                    .max_by(|&a, &b| dot(v, self.frozen.dense(centres[a])).total_cmp(&dot(v, self.frozen.dense(centres[b]))))
-                    .unwrap_or(0)
-            })
-            .collect();
-        let mut by_size: Vec<(usize, usize)> = (0..centres.len()).map(|t| (topic.iter().filter(|&&x| x == t).count(), t)).collect();
-        by_size.sort_by(|a, b| b.cmp(a));
+        let (topic, by_size) = topics(self.frozen, self.deleted);
         for set in TOPIC_SETS {
-            let chosen: Vec<usize> = set.iter().filter_map(|&r| by_size.get(r).map(|&(_, t)| t)).collect();
+            let chosen: Vec<usize> = set.iter().filter_map(|&r| by_size.get(r).copied()).collect();
             out.push(Predicate {
-                title: format!("Topic: {} of {} topics, by size rank {:?}", chosen.len(), centres.len(), set),
+                title: format!("Topic: {} of {} topics, by size rank {:?}", chosen.len(), by_size.len(), set),
                 keeps: (0..n).map(|d| live(d) && chosen.contains(&topic[d])).collect(),
                 topic: true,
             });
@@ -412,6 +400,25 @@ impl Sweep<'_> {
 }
 
 /// Turn `row`'s sums into means and take the median latency.
+/// Each document's topic: the nearest of [`TOPICS`] evenly spaced live
+/// documents' whole-document embeddings. Returns every document's topic and the
+/// topics from the largest to the smallest.
+pub(super) fn topics(frozen: &Frozen, deleted: &[bool]) -> (Vec<usize>, Vec<usize>) {
+    let n = deleted.len();
+    let centres: Vec<usize> = (0..TOPICS).map(|t| t * n / TOPICS).filter(|&d| !deleted[d]).collect();
+    let topic: Vec<usize> = (0..n)
+        .map(|d| {
+            let v = frozen.dense(d);
+            (0..centres.len())
+                .max_by(|&a, &b| dot(v, frozen.dense(centres[a])).total_cmp(&dot(v, frozen.dense(centres[b]))))
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut by_size: Vec<(usize, usize)> = (0..centres.len()).map(|t| (topic.iter().filter(|&&x| x == t).count(), t)).collect();
+    by_size.sort_by(|a, b| b.cmp(a));
+    (topic, by_size.into_iter().map(|(_, t)| t).collect())
+}
+
 fn finish(row: &mut Row, mut latencies: Vec<f64>) {
     let n = row.queries.max(1) as f64;
     row.ndcg.iter_mut().for_each(|v| *v /= n);
