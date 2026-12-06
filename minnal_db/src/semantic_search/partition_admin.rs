@@ -261,6 +261,9 @@ impl SemanticSearchContext {
                     "max_probes": search.max_probes,
                     "first_pass_top_k": search.first_pass_top_k,
                     "top_k": search.top_k,
+                    "probe_strategy": search.probe_strategy,
+                    "probe_ceiling": search.probe_ceiling,
+                    "filter_strategy": search.filter_strategy,
                 },
                 "maintenance": {
                     "target_posting_size": m.target_posting_size,
