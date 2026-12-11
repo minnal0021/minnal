@@ -132,6 +132,39 @@ async fn a_semantic_store_has_its_vector_namespaces_from_the_start() {
     store.shutdown().await.unwrap();
 }
 
+/// The namespaces holding little data have one bucket, two open files each;
+/// those a write or a search reads keep the default count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_namespaces_have_one_bucket_and_searched_ones_the_default() {
+    let (url, _seen) = spawn_service();
+    let db_dir = TempDir::new().unwrap();
+    let store = open_with(db_dir.path(), |b| b.semantic_search(context(&url))).await;
+    store.create(semantic_schema("g", Some(spec(r#"{"embedding_dim":8}"#)))).await.unwrap();
+    store.put("g", DocId::U64(1), serde_json::json!({"text": TEXT})).await.unwrap();
+    wait_for_empty_queue(&store).await;
+    let default = crate::support::TEST_NUM_BUCKETS;
+    let small = crate::SMALL_NAMESPACE_BUCKETS;
+    let registry = store.db.coordinator_for_test().registry.read().clone();
+    for (name, buckets) in [
+        (crate::doc_store::schema::store::SCHEMA_NAMESPACE.to_owned(), small),
+        (crate::namespace_lifecycle::MAINTENANCE_NAMESPACE.to_owned(), small),
+        (crate::namespace_lifecycle::AUDIT_NAMESPACE.to_owned(), small),
+        (crate::metrics::METRICS_NAMESPACE.to_owned(), small),
+        (vector_kv::ivf_centres_ns("g"), small),
+        (vector_kv::ivf_postings_ns("g"), small),
+        (vector_kv::ivf_journal_ns("g"), small),
+        ("g".to_owned(), default),
+        (vector_kv::sparse_vectors_ns("g"), default),
+        (vector_kv::sparse_vectors_meta_ns("g"), default),
+        (vector_kv::dense_vectors_ns("g"), default),
+        (vector_kv::PENDING_VEC_INDEX_NS.to_owned(), default),
+    ] {
+        let id = registry.get_id(&name).unwrap_or_else(|| panic!("{name} exists"));
+        assert_eq!(registry.buckets(id), Some(buckets), "{name}");
+    }
+    store.shutdown().await.unwrap();
+}
+
 /// Enables and drops racing in any order: one of them is refused or both
 /// run one after the other, and whenever the schema ends with semantic
 /// search on, the partition is there.

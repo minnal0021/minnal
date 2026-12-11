@@ -33,9 +33,11 @@ pub mod memtable {
 
 /// `[sharding]`: how keys are spread across buckets.
 pub mod sharding {
-    /// `num_buckets`: buckets the value log and the LSM tree are each split
-    /// into. Fixed when the database is created: an existing database keeps
-    /// the count it was created with, whatever is configured.
+    /// `num_buckets`: buckets the value log and the LSM tree of a new
+    /// namespace are each split into. Each namespace keeps the count it was
+    /// created with (it is in its catalog record), so a change applies to
+    /// namespaces created later only. The engine's small namespaces have one
+    /// bucket whatever is configured (`NamespaceOptions::small`).
     ///
     /// Each namespace holds two open files per bucket (one LSM file and one
     /// value-log file), so the count is also a file-descriptor cost.

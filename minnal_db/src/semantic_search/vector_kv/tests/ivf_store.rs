@@ -63,6 +63,7 @@ async fn an_interrupted_init_is_not_loaded_and_is_redone() {
         .await
         .unwrap();
     // A crash after a centre, before any posting.
+    create_vector_namespaces(&db, "ns").await.unwrap();
     let centres_ns = db.namespace(ivf_centres_ns("ns")).await.unwrap();
     centres_ns.put(9u32.to_be_bytes().to_vec(), f32s_to_bytes(&[1.0; 16])).await.unwrap();
     assert!(!ivf_exists(&db, "ns").await.unwrap());

@@ -8,6 +8,9 @@ use std::time::Duration;
 use super::*;
 use crate::namespace::catalog::CatalogWrite;
 
+/// The bucket count of a namespace created without one.
+const DEFAULT_BUCKETS: usize = 8;
+
 /// An in-memory catalog: the writes applied in order.
 #[derive(Default)]
 struct Catalog(BTreeMap<Vec<u8>, Vec<u8>>);
@@ -27,14 +30,14 @@ impl Catalog {
     }
 
     fn load(&self) -> NamespaceRegistry {
-        NamespaceRegistry::from_catalog(self.0.clone()).unwrap()
+        NamespaceRegistry::from_catalog(self.0.clone(), DEFAULT_BUCKETS).unwrap()
     }
 }
 
 /// A new database's registry, its first records saved.
 fn opened() -> (Catalog, NamespaceRegistry) {
     let mut catalog = Catalog::default();
-    let mut r = NamespaceRegistry::from_catalog(Vec::new()).unwrap();
+    let mut r = NamespaceRegistry::from_catalog(Vec::new(), DEFAULT_BUCKETS).unwrap();
     catalog.save(&mut r);
     (catalog, r)
 }
@@ -57,24 +60,44 @@ fn a_new_registry_has_the_fixed_namespaces_and_saves_them() {
 }
 
 #[test]
+fn bucket_counts_are_saved_and_the_fixed_namespaces_have_theirs() {
+    let (mut catalog, mut r) = opened();
+    let small = r.create("small", Some(1)).unwrap();
+    let wide = r.create("wide", None).unwrap();
+    assert!(r.create("none", Some(0)).is_err(), "a namespace needs a bucket");
+    r.set_ttl_config(small, Duration::from_secs(60), 10).unwrap();
+    catalog.save(&mut r);
+
+    // A changed default applies to namespaces created later only.
+    let mut reloaded = NamespaceRegistry::from_catalog(catalog.0.clone(), 3).unwrap();
+    assert_eq!(reloaded.buckets(small), Some(1), "kept across a TTL change");
+    assert_eq!(reloaded.buckets(wide), Some(DEFAULT_BUCKETS));
+    assert_eq!(reloaded.buckets(DEFAULT_NAMESPACE_ID), Some(DEFAULT_BUCKETS));
+    assert_eq!(reloaded.buckets(SYSTEM_NAMESPACE_ID), Some(SMALL_NAMESPACE_BUCKETS));
+    assert_eq!(reloaded.buckets(NamespaceId::CATALOG), Some(CATALOG_BUCKETS));
+    let later = reloaded.create("later", None).unwrap();
+    assert_eq!(reloaded.buckets(later), Some(3));
+}
+
+#[test]
 fn ids_come_from_one_counter_for_namespaces_and_fields() {
     let (mut catalog, mut r) = opened();
-    let users = r.create("users").unwrap();
+    let users = r.create("users", None).unwrap();
     let status = r.register_schema_field(users, "status", IndexValueType::Str).unwrap();
-    let orders = r.create("orders").unwrap();
+    let orders = r.create("orders", None).unwrap();
     assert_eq!(users.as_u64(), NamespaceId::FIRST_ALLOCATED);
     assert_eq!(status, NamespaceId::FIRST_ALLOCATED + 1);
     assert_eq!(orders.as_u64(), NamespaceId::FIRST_ALLOCATED + 2);
     catalog.save(&mut r);
     // The counter is saved: a reopened registry carries on above every id.
     let mut reloaded = catalog.load();
-    assert_eq!(reloaded.create("next").unwrap().as_u64(), NamespaceId::FIRST_ALLOCATED + 3);
+    assert_eq!(reloaded.create("next", None).unwrap().as_u64(), NamespaceId::FIRST_ALLOCATED + 3);
 }
 
 #[test]
 fn the_counter_is_saved_before_the_record_that_uses_its_id() {
     let (_, mut r) = opened();
-    r.create("users").unwrap();
+    r.create("users", None).unwrap();
     let writes = r.take_writes();
     assert_eq!(writes.len(), 2);
     assert!(
@@ -86,9 +109,9 @@ fn the_counter_is_saved_before_the_record_that_uses_its_id() {
 #[test]
 fn a_recreated_name_gets_a_new_id() {
     let (mut catalog, mut r) = opened();
-    let first = r.create("ns1").unwrap();
+    let first = r.create("ns1", None).unwrap();
     r.remove("ns1").unwrap();
-    let second = r.create("ns1").unwrap();
+    let second = r.create("ns1", None).unwrap();
     assert_ne!(first, second);
     catalog.save(&mut r);
     assert_eq!(catalog.load().get_id("ns1"), Some(second));
@@ -97,7 +120,7 @@ fn a_recreated_name_gets_a_new_id() {
 #[test]
 fn a_removed_namespace_takes_its_ttl_and_field_records_with_it() {
     let (mut catalog, mut r) = opened();
-    let cache = r.create("cache").unwrap();
+    let cache = r.create("cache", None).unwrap();
     r.set_ttl_config(cache, Duration::from_secs(60), 10).unwrap();
     r.register_schema_field(cache, "status", IndexValueType::Str).unwrap();
     catalog.save(&mut r);
@@ -116,7 +139,7 @@ fn a_removed_namespace_takes_its_ttl_and_field_records_with_it() {
 #[test]
 fn ttl_settings_are_saved_and_removed() {
     let (mut catalog, mut r) = opened();
-    let cache = r.create("cache").unwrap();
+    let cache = r.create("cache", None).unwrap();
     r.set_ttl_config(cache, Duration::from_secs(3600), 500).unwrap();
     catalog.save(&mut r);
     assert_eq!(catalog.load().ttl_config(cache), Some((Duration::from_secs(3600), 500)));
@@ -132,7 +155,7 @@ fn ttl_settings_are_saved_and_removed() {
 #[test]
 fn fields_and_their_dropped_flag_are_saved() {
     let (mut catalog, mut r) = opened();
-    let users = r.create("users").unwrap();
+    let users = r.create("users", None).unwrap();
     let status = r.register_schema_field(users, "status", IndexValueType::Str).unwrap();
     let age = r.register_schema_field(users, "age", IndexValueType::Int).unwrap();
     assert!(r.mark_schema_field_dropped(users, age).unwrap());
@@ -154,7 +177,7 @@ fn fields_and_their_dropped_flag_are_saved() {
 #[test]
 fn registering_a_live_field_again_writes_nothing() {
     let (_, mut r) = opened();
-    let users = r.create("users").unwrap();
+    let users = r.create("users", None).unwrap();
     let id = r.register_schema_field(users, "status", IndexValueType::Str).unwrap();
     r.take_writes();
     assert_eq!(r.register_schema_field(users, "status", IndexValueType::Str).unwrap(), id);
@@ -166,7 +189,7 @@ fn registering_a_live_field_again_writes_nothing() {
 #[test]
 fn names_that_cannot_be_a_directory_or_are_taken_are_refused() {
     let (_, mut r) = opened();
-    r.create(&"x".repeat(crate::layout::MAX_NAMESPACE_NAME_BYTES)).unwrap();
+    r.create(&"x".repeat(crate::layout::MAX_NAMESPACE_NAME_BYTES), None).unwrap();
     for bad in [
         "x".repeat(crate::layout::MAX_NAMESPACE_NAME_BYTES + 1),
         String::new(),
@@ -175,7 +198,7 @@ fn names_that_cannot_be_a_directory_or_are_taken_are_refused() {
         CATALOG_NAMESPACE.to_owned(),
         DEFAULT_NAMESPACE.to_owned(),
     ] {
-        assert!(r.create(&bad).is_err(), "{bad:?}");
+        assert!(r.create(&bad, None).is_err(), "{bad:?}");
     }
 }
 
@@ -192,10 +215,11 @@ fn the_fixed_namespaces_cannot_be_removed() {
 #[test]
 fn a_record_that_cannot_be_a_directory_is_removed_at_open() {
     let (mut catalog, mut r) = opened();
-    let kept = r.create("kept").unwrap();
+    let kept = r.create("kept", None).unwrap();
     catalog.save(&mut r);
     let too_long = "x".repeat(300);
-    let CatalogWrite::Put { key, value } = crate::namespace::catalog::namespace_write(&too_long, NamespaceId::from_u64(5000), None) else {
+    let CatalogWrite::Put { key, value } = crate::namespace::catalog::namespace_write(&too_long, NamespaceId::from_u64(5000), DEFAULT_BUCKETS, None)
+    else {
         unreachable!()
     };
     catalog.0.insert(key, value);
@@ -211,9 +235,9 @@ fn a_record_that_cannot_be_a_directory_is_removed_at_open() {
 #[test]
 fn a_counter_below_an_id_in_use_is_moved_above_it() {
     let (mut catalog, mut r) = opened();
-    let users = r.create("users").unwrap();
+    let users = r.create("users", None).unwrap();
     catalog.save(&mut r);
     catalog.0.insert(b"next_id".to_vec(), 7u64.to_le_bytes().to_vec());
     let mut reloaded = catalog.load();
-    assert!(reloaded.create("orders").unwrap() > users);
+    assert!(reloaded.create("orders", None).unwrap() > users);
 }

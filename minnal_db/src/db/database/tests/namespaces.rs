@@ -93,7 +93,7 @@ fn lookup_open_store_reports_the_creation_window_as_not_ready() {
     }
 
     // The middle of `create_namespace`: the name is published, the store not yet.
-    let half = db.registry.write().create("half").unwrap();
+    let half = db.registry.write().create("half", None).unwrap();
     assert!(matches!(db.lookup_open_store("half"), OpenStoreLookup::NotReady));
     assert_eq!(db.get_namespace_id("half"), Some(half));
 }

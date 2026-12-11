@@ -1,5 +1,5 @@
-//! `NamespaceRegistry`: every namespace's name, id, TTL settings and field
-//! indexes, in memory, read from and saved to the system catalog
+//! `NamespaceRegistry`: every namespace's name, id, bucket count, TTL settings
+//! and field indexes, in memory, read from and saved to the system catalog
 //! (`catalog.rs`).
 //!
 //! `default`, `system` and `system_catalog` always exist, with fixed ids.
@@ -15,9 +15,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use super::NamespaceId;
 use super::catalog::{self, CATALOG_NAMESPACE, CatalogEntry, CatalogWrite};
 use super::schema::{NamespaceSchema, Registered};
+use super::{NamespaceId, SMALL_NAMESPACE_BUCKETS, bucket_count_problem};
 use crate::error::{KVError, Result};
 use crate::field_index::{FieldId, IndexValueType};
 
@@ -48,22 +48,32 @@ pub const VECTOR_COMPANION_SUFFIXES: [&str; 6] = [
     "_ivf_journal",
 ];
 
-/// The namespaces every database has, with their fixed ids. The catalog's own
-/// record is implicit; the others are saved like any namespace (they can have
-/// TTL settings and field indexes).
-const FIXED: [(&str, NamespaceId); 3] = [
-    (DEFAULT_NAMESPACE, NamespaceId::DEFAULT),
-    (SYSTEM_NAMESPACE, NamespaceId::SYSTEM),
-    (CATALOG_NAMESPACE, NamespaceId::CATALOG),
+/// The namespaces every database has, with their fixed ids and bucket counts
+/// (`None`: the database's default). The catalog's own record is implicit, as
+/// it must be opened before any record is read; the others are saved like any
+/// namespace (they can have TTL settings and field indexes).
+const FIXED: [(&str, NamespaceId, Option<usize>); 3] = [
+    (DEFAULT_NAMESPACE, NamespaceId::DEFAULT, None),
+    (SYSTEM_NAMESPACE, NamespaceId::SYSTEM, Some(SMALL_NAMESPACE_BUCKETS)),
+    (CATALOG_NAMESPACE, NamespaceId::CATALOG, Some(CATALOG_BUCKETS)),
 ];
 
-/// Every namespace's name, id, TTL settings and field indexes. See the module docs.
+/// The system catalog's bucket count, which its store opens with before
+/// anything is read.
+pub(crate) const CATALOG_BUCKETS: usize = SMALL_NAMESPACE_BUCKETS;
+
+/// Every namespace's name, id, bucket count, TTL settings and field indexes.
+/// See the module docs.
 #[derive(Debug, Clone)]
 pub struct NamespaceRegistry {
     /// name -> id
     namespaces: HashMap<String, NamespaceId>,
     /// id -> name (for reverse lookups)
     id_to_name: HashMap<NamespaceId, String>,
+    /// id -> bucket count
+    buckets: HashMap<NamespaceId, usize>,
+    /// The bucket count of a namespace created without one.
+    default_buckets: usize,
     /// namespace id -> its field indexes
     schemas: HashMap<NamespaceId, NamespaceSchema>,
     /// namespace id -> (ttl, max_deletes_per_run) for TTL-enabled namespaces.
@@ -75,23 +85,28 @@ pub struct NamespaceRegistry {
 }
 
 impl NamespaceRegistry {
-    /// A new database's registry: the fixed namespaces only. Their records and
-    /// the counter are pending, to be saved once the database is open.
-    pub(crate) fn new() -> Self {
-        let mut r = Self {
+    /// A registry holding no namespace.
+    fn empty(default_buckets: usize, next_id: u64) -> Self {
+        Self {
             namespaces: HashMap::new(),
             id_to_name: HashMap::new(),
+            buckets: HashMap::new(),
+            default_buckets,
             schemas: HashMap::new(),
             ttl_configs: HashMap::new(),
-            next_id: NamespaceId::FIRST_ALLOCATED,
+            next_id,
             pending: Vec::new(),
-        };
+        }
+    }
+
+    /// A new database's registry: the fixed namespaces only. Their records and
+    /// the counter are pending, to be saved once the database is open.
+    /// Namespaces created without a bucket count get `default_buckets`.
+    pub(crate) fn new(default_buckets: usize) -> Self {
+        let mut r = Self::empty(default_buckets, NamespaceId::FIRST_ALLOCATED);
         r.pending.push(catalog::next_id_write(r.next_id));
-        for (name, id) in FIXED {
-            r.insert(name, id);
-            if id != NamespaceId::CATALOG {
-                r.pending.push(catalog::namespace_write(name, id, None));
-            }
+        for (name, _, _) in FIXED {
+            r.insert_fixed(name);
         }
         r
     }
@@ -100,29 +115,22 @@ impl NamespaceRegistry {
     /// empty catalog. Records a database cannot use — a namespace whose name
     /// cannot be a directory, a field of a namespace that does not exist —
     /// are left out, and their deletes are pending.
-    pub(crate) fn from_catalog(records: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Result<Self> {
+    pub(crate) fn from_catalog(records: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>, default_buckets: usize) -> Result<Self> {
         let mut entries = Vec::new();
         for (key, value) in records {
             entries.push((key.clone(), catalog::decode(&key, &value)?));
         }
         if entries.is_empty() {
-            return Ok(Self::new());
+            return Ok(Self::new(default_buckets));
         }
-        let mut r = Self {
-            namespaces: HashMap::new(),
-            id_to_name: HashMap::new(),
-            schemas: HashMap::new(),
-            ttl_configs: HashMap::new(),
-            next_id: 0,
-            pending: Vec::new(),
-        };
-        r.insert(CATALOG_NAMESPACE, NamespaceId::CATALOG);
+        let mut r = Self::empty(default_buckets, 0);
+        r.insert_fixed(CATALOG_NAMESPACE);
         let mut next_id = None;
         let mut fields = Vec::new();
         for (key, entry) in entries {
             match entry {
                 CatalogEntry::NextId(n) => next_id = Some(n),
-                CatalogEntry::Namespace { name, id, ttl } => {
+                CatalogEntry::Namespace { name, id, buckets, ttl } => {
                     if let Some(problem) = crate::layout::namespace_name_problem(&name) {
                         // A failed create once left such an entry, and opening
                         // it failed every later start of the database.
@@ -130,7 +138,7 @@ impl NamespaceRegistry {
                         r.pending.push(CatalogWrite::Delete { key });
                         continue;
                     }
-                    r.insert(&name, id);
+                    r.insert(&name, id, buckets);
                     if let Some(ttl) = ttl {
                         r.ttl_configs.insert(id, ttl);
                     }
@@ -150,10 +158,9 @@ impl NamespaceRegistry {
                 }
             }
         }
-        for (name, id) in FIXED {
+        for (name, _, _) in FIXED {
             if !r.namespaces.contains_key(name) {
-                r.insert(name, id);
-                r.pending.push(catalog::namespace_write(name, id, None));
+                r.insert_fixed(name);
             }
         }
         // The counter is saved before any id it hands out is used, so it is
@@ -177,10 +184,21 @@ impl NamespaceRegistry {
         Ok(r)
     }
 
-    fn insert(&mut self, name: &str, id: NamespaceId) {
+    fn insert(&mut self, name: &str, id: NamespaceId, buckets: usize) {
         self.namespaces.insert(name.to_string(), id);
         self.id_to_name.insert(id, name.to_string());
+        self.buckets.insert(id, buckets);
         self.schemas.insert(id, NamespaceSchema::default());
+    }
+
+    /// Insert the fixed namespace `name` with its id and bucket count, its
+    /// record pending (the catalog has none).
+    fn insert_fixed(&mut self, name: &str) {
+        let (_, id, buckets) = FIXED.into_iter().find(|&(fixed, _, _)| fixed == name).expect("a fixed namespace");
+        self.insert(name, id, buckets.unwrap_or(self.default_buckets));
+        if id != NamespaceId::CATALOG {
+            self.pending.push(catalog::namespace_write(name, id, self.buckets[&id], None));
+        }
     }
 
     /// The next id of the counter. Its new value is the first pending write,
@@ -197,18 +215,23 @@ impl NamespaceRegistry {
         std::mem::take(&mut self.pending)
     }
 
-    /// Create a new namespace and return its id, a new one from the counter.
-    /// Returns an error if the name already exists.
-    pub fn create(&mut self, name: &str) -> Result<NamespaceId> {
+    /// Create a new namespace with `buckets` buckets (`None`: the default) and
+    /// return its id, a new one from the counter. Returns an error if the name
+    /// already exists.
+    pub fn create(&mut self, name: &str, buckets: Option<usize>) -> Result<NamespaceId> {
         if let Some(problem) = crate::layout::namespace_name_problem(name) {
             return Err(KVError::Serialization(problem));
+        }
+        let buckets = buckets.unwrap_or(self.default_buckets);
+        if let Some(problem) = bucket_count_problem(buckets) {
+            return Err(KVError::Serialization(format!("namespace '{name}': {problem}")));
         }
         if self.namespaces.contains_key(name) {
             return Err(KVError::Serialization(format!("Namespace '{}' already exists", name)));
         }
         let id = NamespaceId::from_u64(self.allocate_id());
-        self.insert(name, id);
-        self.pending.push(catalog::namespace_write(name, id, None));
+        self.insert(name, id, buckets);
+        self.pending.push(catalog::namespace_write(name, id, buckets, None));
         Ok(id)
     }
 
@@ -220,6 +243,11 @@ impl NamespaceRegistry {
     /// Get the name for a namespace by ID
     pub fn get_name(&self, id: NamespaceId) -> Option<&str> {
         self.id_to_name.get(&id).map(|s| s.as_str())
+    }
+
+    /// A namespace's bucket count, fixed when it was created.
+    pub fn buckets(&self, id: NamespaceId) -> Option<usize> {
+        self.buckets.get(&id).copied()
     }
 
     /// List all active namespace names and their IDs
@@ -235,7 +263,7 @@ impl NamespaceRegistry {
     /// Remove a namespace, with its TTL settings and field records. The
     /// namespaces with fixed ids cannot be removed.
     pub fn remove(&mut self, name: &str) -> Result<NamespaceId> {
-        if FIXED.iter().any(|&(fixed, _)| fixed == name) {
+        if FIXED.iter().any(|&(fixed, _, _)| fixed == name) {
             return Err(KVError::Serialization(format!("Cannot remove the {name} namespace")));
         }
         let id = self
@@ -243,6 +271,7 @@ impl NamespaceRegistry {
             .remove(name)
             .ok_or_else(|| KVError::Serialization(format!("Namespace '{}' does not exist", name)))?;
         self.id_to_name.remove(&id);
+        self.buckets.remove(&id);
         self.ttl_configs.remove(&id);
         // The namespace's record first: once it is gone the namespace is, and
         // a field record left by a crash is removed at the next open.
@@ -267,8 +296,12 @@ impl NamespaceRegistry {
         if ns_id == NamespaceId::CATALOG {
             return Err(KVError::Serialization("the system catalog has no settings to change".to_owned()));
         }
-        self.pending
-            .push(catalog::namespace_write(name, ns_id, self.ttl_configs.get(&ns_id).copied()));
+        self.pending.push(catalog::namespace_write(
+            name,
+            ns_id,
+            self.buckets[&ns_id],
+            self.ttl_configs.get(&ns_id).copied(),
+        ));
         Ok(())
     }
 

@@ -453,17 +453,19 @@ async fn every_key_reaches_the_opened_database() {
     db.shutdown().await.unwrap();
 
     let mut expected = ConfigFile::from_file(&path, API_SERVER_TABLES).unwrap().0.db_config();
-    expected.lsm_config.num_buckets = 3;
     expected.lsm_config.skip_list_capacity = 777;
     let mut opened_lsm_dirless = opened.clone();
     opened_lsm_dirless.lsm_config.data_dir = expected.lsm_config.data_dir.clone();
     assert_eq!(opened_lsm_dirless, expected);
     assert_eq!(opened.fail_log_dir, Some(fail_dir));
 
-    // A database keeps the bucket count it was created with.
+    // A namespace keeps the bucket count it was created with; the setting is
+    // the count of namespaces created later.
     let text = std::fs::read_to_string(&path).unwrap().replace("num_buckets = 3", "num_buckets = 5");
     std::fs::write(&path, text).unwrap();
     let db = crate::AsyncDb::open_with_config_file(path).await.unwrap();
-    assert_eq!(db.coordinator_for_test().config.num_buckets, 3);
+    let database = db.coordinator_for_test();
+    assert_eq!(database.config.num_buckets, 5);
+    assert_eq!(database.registry.read().buckets(crate::DEFAULT_NAMESPACE_ID), Some(3));
     db.shutdown().await.unwrap();
 }

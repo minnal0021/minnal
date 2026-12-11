@@ -8,7 +8,7 @@
 //! | Key | Value |
 //! |---|---|
 //! | `next_id` | the next id to hand out (u64, little-endian) |
-//! | `ns/{name}` | a namespace's id and TTL settings |
+//! | `ns/{name}` | a namespace's id, bucket count and TTL settings |
 //! | `field/{ns_id}/{field_name}` | a field index's id, value type and `dropped` flag |
 //!
 //! `ns_id` in a field key is 8 big-endian bytes, so one namespace's fields
@@ -33,7 +33,7 @@ const NS_PREFIX: &[u8] = b"ns/";
 const FIELD_PREFIX: &[u8] = b"field/";
 
 /// The first byte of every record value: its layout's version.
-const RECORD_VERSION: u8 = 1;
+const RECORD_VERSION: u8 = 2;
 
 /// A write to the catalog, made by `Database::update_registry`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,7 @@ pub(crate) enum CatalogEntry {
     Namespace {
         name: String,
         id: NamespaceId,
+        buckets: usize,
         ttl: Option<(Duration, usize)>,
     },
     Field {
@@ -60,6 +61,8 @@ pub(crate) enum CatalogEntry {
 #[derive(Archive, RkyvSerialize, RkyvDeserialize)]
 struct NamespaceRecord {
     id: u64,
+    /// The namespace's bucket count, fixed when it was created.
+    buckets: u64,
     ttl: Option<TtlRecord>,
 }
 
@@ -133,9 +136,10 @@ pub(crate) fn namespace_key(name: &str) -> Vec<u8> {
 }
 
 /// The write saving namespace `name`'s record.
-pub(crate) fn namespace_write(name: &str, id: NamespaceId, ttl: Option<(Duration, usize)>) -> CatalogWrite {
+pub(crate) fn namespace_write(name: &str, id: NamespaceId, buckets: usize, ttl: Option<(Duration, usize)>) -> CatalogWrite {
     let record = NamespaceRecord {
         id: id.as_u64(),
+        buckets: buckets as u64,
         ttl: ttl.map(|(ttl, max_deletes)| TtlRecord {
             ttl_millis: ttl.as_millis() as u64,
             max_deletes: max_deletes as u64,
@@ -175,9 +179,14 @@ pub(crate) fn decode(key: &[u8], value: &[u8]) -> Result<CatalogEntry> {
     if let Some(name) = key.strip_prefix(NS_PREFIX) {
         let name = std::str::from_utf8(name).map_err(|e| corrupt(key, e))?.to_owned();
         let record = rkyv::from_bytes::<NamespaceRecord, rkyv::rancor::Error>(payload(key, value)?).map_err(|e| corrupt(key, e))?;
+        let buckets = usize::try_from(record.buckets).map_err(|e| corrupt(key, e))?;
+        if let Some(problem) = super::bucket_count_problem(buckets) {
+            return Err(corrupt(key, problem));
+        }
         return Ok(CatalogEntry::Namespace {
             name,
             id: NamespaceId::from_u64(record.id),
+            buckets,
             ttl: record.ttl.map(|t| (Duration::from_millis(t.ttl_millis), t.max_deletes as usize)),
         });
     }
@@ -219,10 +228,11 @@ mod tests {
         assert_eq!(decoded(next_id_write(1029)), CatalogEntry::NextId(1029));
         let ttl = Some((Duration::from_secs(3600), 500));
         assert_eq!(
-            decoded(namespace_write("users", NamespaceId::from_u64(1024), ttl)),
+            decoded(namespace_write("users", NamespaceId::from_u64(1024), 3, ttl)),
             CatalogEntry::Namespace {
                 name: "users".into(),
                 id: NamespaceId::from_u64(1024),
+                buckets: 3,
                 ttl
             }
         );
@@ -251,7 +261,7 @@ mod tests {
 
     #[test]
     fn damaged_records_are_errors() {
-        let CatalogWrite::Put { key, mut value } = namespace_write("users", NamespaceId::from_u64(1024), None) else {
+        let CatalogWrite::Put { key, mut value } = namespace_write("users", NamespaceId::from_u64(1024), 8, None) else {
             unreachable!()
         };
         assert!(decode(b"unknown", b"").is_err());
@@ -260,5 +270,9 @@ mod tests {
         value[0] = 9;
         assert!(decode(&key, &value).is_err(), "an unknown version");
         assert!(decode(b"field/1234", &value).is_err(), "a field key without its namespace id");
+        let CatalogWrite::Put { value, .. } = namespace_write("users", NamespaceId::from_u64(1024), 0, None) else {
+            unreachable!()
+        };
+        assert!(decode(&key, &value).is_err(), "a namespace with no buckets");
     }
 }

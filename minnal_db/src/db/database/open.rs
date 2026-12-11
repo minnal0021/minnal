@@ -74,35 +74,23 @@ fn any_level1_data(db_path: &Path) -> std::io::Result<bool> {
 
 impl Database {
     /// Open a multi-namespace database at the given path
-    pub fn open(db_path: &Path, mut config: DbConfig) -> Result<Self> {
+    pub fn open(db_path: &Path, config: DbConfig) -> Result<Self> {
+        let wal_segment_size = Wal::validate_segment_size(config.wal_segment_size)?;
+        Self::open_with_wal_segment(db_path, config, wal_segment_size)
+    }
+
+    /// Open, with main-WAL segments of `wal_segment_size` bytes, checked by
+    /// the caller: tests use smaller segments than a config may name.
+    pub(super) fn open_with_wal_segment(db_path: &Path, mut config: DbConfig, wal_segment_size: u32) -> Result<Self> {
         // Each namespace holds files open for as long as it runs, more than
         // the default soft limit allows on macOS (256) for a few stores.
         crate::support::open_file_limit::raise_open_file_limit();
         std::fs::create_dir_all(db_path)?;
 
-        // Detect existing bucket count from the default namespace's value logs
-        let default_vlog_dir =
-            crate::layout::namespace_value_log_dir(&crate::layout::namespace_data_dir(db_path, crate::namespace::DEFAULT_NAMESPACE));
-        if default_vlog_dir.exists() {
-            let existing_count = Self::detect_bucket_count(&default_vlog_dir);
-            if existing_count > 0 && existing_count != config.num_buckets {
-                warn!(
-                    "[WARNING] Configured num_buckets={} but existing database at '{}' uses {} buckets. \
-                     The configured value will NOT be applied. To change bucket count, \
-                     database migration must be done externally.",
-                    config.num_buckets,
-                    db_path.display(),
-                    existing_count,
-                );
-                config.num_buckets = existing_count;
-            }
-        }
-
-        // Propagate top-level config values into lsm_config
-        config.lsm_config.num_buckets = config.num_buckets;
+        // Each store's bucket count is its own (`open_store_files`).
         config.lsm_config.skip_list_capacity = config.skip_list_capacity;
 
-        let (wal, wal_metadata, wal_metadata_path, next_seq_start) = open_main_wal(db_path, Wal::validate_segment_size(config.wal_segment_size)?)?;
+        let (wal, wal_metadata, wal_metadata_path, next_seq_start) = open_main_wal(db_path, wal_segment_size)?;
         let next_seq = Arc::new(AtomicU64::new(next_seq_start));
 
         let wal_metadata = Arc::new(RwLock::new(wal_metadata));
@@ -134,6 +122,8 @@ impl Database {
             config.threshold_config.index_overlay_soft_bytes,
             config.threshold_config.index_overlay_hard_bytes,
         ));
+        // Replaced by the catalog's in `finish_open`.
+        let registry = NamespaceRegistry::new(config.num_buckets);
         let db = Self {
             db_path: db_path.to_path_buf(),
             config,
@@ -144,7 +134,7 @@ impl Database {
             pending_wal_flushes,
             wal_gc_in_progress: Arc::new(AtomicBool::new(false)),
             vector_index_wal,
-            registry: RwLock::new(NamespaceRegistry::new()),
+            registry: RwLock::new(registry),
             namespace_create_lock: Mutex::new(()),
             index_activate_lock: Mutex::new(()),
             stores: RwLock::new(stores),
@@ -191,30 +181,6 @@ impl Database {
             warn!("[STARTUP] vector index WAL: dropped a torn tail of {} bytes", report.torn_bytes_dropped);
         }
         Ok(wal)
-    }
-
-    /// Detect an existing database's bucket count from its value-log filenames.
-    ///
-    /// Both the segment files (`value_log_{bucket}.seg000123`) and the per-bucket
-    /// metadata (`value_log_{bucket}.metadata`) name their bucket right after the
-    /// `value_log_` prefix. A bucket now owns **many** segment files, so a plain file
-    /// count over-reports; instead take the highest bucket id seen and add one. Buckets
-    /// are numbered `0..num_buckets`, so that is the original count — and it stays
-    /// correct even if one bucket's files are momentarily absent.
-    pub(super) fn detect_bucket_count(vlog_dir: &Path) -> usize {
-        let Ok(entries) = std::fs::read_dir(vlog_dir) else {
-            return 0;
-        };
-        let highest = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                let rest = name.strip_prefix("value_log_")?;
-                rest.split('.').next()?.parse::<u32>().ok()
-            })
-            .max();
-        highest.map_or(0, |b| b as usize + 1)
     }
 
     /// Wire up LSM flush observers for all KVStores

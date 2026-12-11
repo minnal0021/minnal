@@ -2,51 +2,50 @@
 
 use crate::db::database::{Database, LsmFlushObserverHub, OpenStoreLookup};
 use crate::db::error::Result;
-use crate::kv_store::KVStore;
-use crate::namespace::NamespaceId;
+use crate::error::KVError;
+use crate::namespace::{NamespaceId, NamespaceOptions};
 use crate::storage::lsm::tree::LsmFlushObserver;
 
 use log::warn;
 use std::sync::Arc;
-use std::time::Duration;
 
 impl Database {
-    /// Create a new namespace. Returns the namespace ID.
+    /// The id of namespace `name`, created with the database's default bucket
+    /// count if it does not exist.
     pub fn create_namespace(&self, name: &str) -> Result<NamespaceId> {
-        self.create_namespace_with_ttl(name, None)
+        self.namespace_id_or_create(name, &NamespaceOptions::default())
     }
 
-    /// Create a new namespace with an optional TTL. Returns the namespace ID.
-    /// The TTL is recorded on the store; the single global TTL worker (started by
-    /// the async facade's `namespace_with_ttl`) expires records older than it.
-    pub fn create_namespace_with_ttl(&self, name: &str, ttl: Option<Duration>) -> Result<NamespaceId> {
+    /// The id of namespace `name`, created with `options`' bucket count and TTL
+    /// if it does not exist. An existing namespace must have the bucket count
+    /// asked for, if one is ([`KVError::BucketCountMismatch`]); its TTL is the
+    /// caller's to record (`AsyncDb::namespace_with`). The TTL worker, started
+    /// by the facade, expires the records of a namespace with a TTL.
+    pub fn namespace_id_or_create(&self, name: &str, options: &NamespaceOptions) -> Result<NamespaceId> {
         self.check_closed()?;
+        if let Some(existing) = self.existing_namespace_id(name, options.buckets)? {
+            return Ok(existing);
+        }
 
         // Held until this function returns, so no one can observe the window
         // between the registry publish below and the `stores` insert at the end.
         let _create = self.namespace_create_lock.lock();
 
-        // Idempotent under the lock. Callers reach this through get-or-create
-        // (`Db::namespace`), which checks for the name and creates it if absent —
-        // two of them racing a brand-new name both see it absent, and without
-        // this the loser would get a spurious "already exists" from the registry.
-        if let Some(existing) = self.registry.read().get_id(name) {
+        // Again under the lock: two callers racing a brand-new name both found
+        // it absent, and the loser would get "already exists" from the registry.
+        if let Some(existing) = self.existing_namespace_id(name, options.buckets)? {
             return Ok(existing);
         }
 
-        let ns_id = self.update_registry(|r| r.create(name))?;
+        let (ns_id, buckets) = self.update_registry(|r| {
+            let id = r.create(name, options.buckets)?;
+            Ok((id, r.buckets(id).expect("a namespace just created has a bucket count")))
+        })?;
 
         let ns_path = crate::layout::namespace_data_dir(&self.db_path, name);
         let dir_existed = ns_path.exists();
-        let kv_store = match KVStore::open_with_ttl(
-            ns_id,
-            name,
-            &ns_path,
-            self.config.lsm_config.clone(),
-            self.config.sync_config,
-            self.config.segment_size_bytes,
-            ttl,
-        ) {
+        let ttl = options.ttl.map(|(ttl, _)| ttl);
+        let kv_store = match Self::open_store_files(&self.db_path, &self.config, ns_id, name, buckets, ttl) {
             Ok(store) => store,
             Err(e) => {
                 // The registry is durable already: left there, the next open of
@@ -60,14 +59,7 @@ impl Database {
                 return Err(e);
             }
         };
-        kv_store.set_verify_checksums_on_read(self.config.verify_checksums_on_read);
-        kv_store.set_seq_counter(self.next_seq.clone());
-        // Per-namespace metrics: each store owns its own counters; the engine-wide
-        // view is the sum of all stores' snapshots plus the global instance.
-        kv_store.set_metrics(std::sync::Arc::new(crate::metrics::EngineMetrics::default()));
-        kv_store.set_index_gap_sink(Some(
-            Arc::clone(&self.rejected_index_updates) as Arc<dyn crate::kv_store::index_set::IndexGapSink>
-        ));
+        self.prepare_opened_store(&kv_store);
 
         // Wire up flush observer
         let observer: Arc<dyn LsmFlushObserver> = Arc::new(LsmFlushObserverHub::new(
@@ -93,6 +85,24 @@ impl Database {
 
         self.stores.write().insert(ns_id, Arc::new(kv_store));
         Ok(ns_id)
+    }
+
+    /// The id of namespace `name` if it exists, checked to have `buckets`
+    /// buckets when that is given.
+    fn existing_namespace_id(&self, name: &str, buckets: Option<usize>) -> Result<Option<NamespaceId>> {
+        let registry = self.registry.read();
+        let Some(id) = registry.get_id(name) else {
+            return Ok(None);
+        };
+        let has = registry.buckets(id).expect("every namespace has a bucket count");
+        match buckets {
+            Some(requested) if requested != has => Err(KVError::BucketCountMismatch {
+                namespace: name.to_owned(),
+                has,
+                requested,
+            }),
+            _ => Ok(Some(id)),
+        }
     }
 
     /// List all namespaces (name, id)

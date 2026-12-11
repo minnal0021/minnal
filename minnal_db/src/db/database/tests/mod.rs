@@ -21,6 +21,7 @@ fn saved_wal_metadata(dir: &TempDir) -> WalMetadata {
 }
 
 mod async_db;
+mod buckets;
 mod catalog;
 mod crash;
 mod field_index;

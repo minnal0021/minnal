@@ -3,10 +3,10 @@
 //! A database holds many files open for as long as it runs: each namespace
 //! keeps one L1 file and one value-log segment per bucket (16 with the default
 //! 8 buckets, even when empty), and up to 32 older segments per bucket once it
-//! has data. A fresh API server, with only its system namespaces, held 142
-//! descriptors; one semantic store added 112 more. The default *soft* limit is
-//! 256 on macOS and usually 1024 on Linux, so the engine ran out of descriptors
-//! on a Mac at its first semantic store.
+//! has data. A fresh API server holds 58 descriptors (its small system
+//! namespaces have one bucket each), and each semantic store adds 70. The
+//! default *soft* limit is 256 on macOS and usually 1024 on Linux, so a few
+//! stores would exhaust it on a Mac.
 //!
 //! The soft limit is only a default: a process may raise it up to its hard
 //! limit without privileges. So the first database to open in a process raises

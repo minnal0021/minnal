@@ -67,6 +67,16 @@ pub struct HistoryRecord {
     pub data: serde_json::Value,
 }
 
+/// The namespace holding every record, which expire after `ttl`: small, since
+/// records are rare.
+async fn history_namespace(db: &AsyncDb, ttl: Duration) -> Result<crate::AsyncNamespace, crate::KVError> {
+    db.namespace_with(
+        HISTORY_NS.to_string(),
+        crate::NamespaceOptions::small().with_ttl(ttl, HISTORY_MAX_DELETES),
+    )
+    .await
+}
+
 fn prefix(namespace: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(namespace.len() + 1);
     k.extend_from_slice(namespace.as_bytes());
@@ -86,10 +96,7 @@ pub async fn record(db: &AsyncDb, namespace: &str, kind: RecordKind, data: &impl
     let mut key = prefix(namespace);
     key.extend_from_slice(&now_ms().to_be_bytes());
     key.push(kind.tag());
-    db.namespace_with_ttl(HISTORY_NS.to_string(), ttl, HISTORY_MAX_DELETES)
-        .await?
-        .put(key, value)
-        .await
+    history_namespace(db, ttl).await?.put(key, value).await
 }
 
 /// `namespace`'s records, newest first: at most `limit` (capped at
@@ -110,7 +117,7 @@ pub async fn read(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let ns = db.namespace_with_ttl(HISTORY_NS.to_string(), ttl, HISTORY_MAX_DELETES).await?;
+    let ns = history_namespace(db, ttl).await?;
     let start = prefix(namespace);
     // `namespace ‖ 0x01`: the first key past every `namespace ‖ 0x00 ‖ …` key.
     let mut end = start.clone();
@@ -224,7 +231,7 @@ mod tests {
             .await
             .unwrap();
         let ttl = crate::defaults::semantic_search::PARTITION_HISTORY_TTL;
-        let ns = db.namespace_with_ttl(HISTORY_NS.to_string(), ttl, HISTORY_MAX_DELETES).await.unwrap();
+        let ns = history_namespace(&db, ttl).await.unwrap();
         // More records than one key page, one millisecond apart, every tenth a
         // recall check; written directly so their timestamps are distinct.
         let n = crate::kv_store::KEY_PAGE as u64 * 2 + 7;

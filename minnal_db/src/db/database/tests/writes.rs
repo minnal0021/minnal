@@ -204,48 +204,6 @@ fn concurrent_same_key_puts_keep_value_log_accounting_exact() {
 }
 
 #[test]
-fn existing_bucket_count_is_detected_from_segmented_value_logs() {
-    // num_buckets is locked at creation: reopening with a different configured
-    // value must NOT re-shard. detect_bucket_count reads the count back from the
-    // value-log filenames — which are now `value_log_{bucket}.segNNNNNN`, not the
-    // old `value_log_{bucket}.log`. A stale matcher would see zero buckets and
-    // silently honour the new config, corrupting key→bucket sharding.
-    let dir = TempDir::new().unwrap();
-    let original_buckets = 3;
-
-    {
-        let mut config = create_db_config();
-        config.num_buckets = original_buckets;
-        let db = Database::open(dir.path(), config).unwrap();
-        for i in 0..30u32 {
-            db.put(format!("k{i}").as_bytes(), format!("v{i}").as_bytes()).unwrap();
-        }
-        assert_eq!(db.config.num_buckets, original_buckets);
-        db.shutdown().unwrap();
-    }
-
-    // Reopen asking for a DIFFERENT bucket count.
-    let mut config = create_db_config();
-    config.num_buckets = original_buckets + 3;
-    let db = Database::open(dir.path(), config).unwrap();
-    assert_eq!(
-        db.config.num_buckets, original_buckets,
-        "the original bucket count must be detected from the segment files and preserved, not the newly configured one"
-    );
-
-    // Every value is still readable — keys resolved to the same buckets they were
-    // written to, which they only can if the original count was honoured.
-    for i in 0..30u32 {
-        assert_eq!(
-            db.get(format!("k{i}").as_bytes()).unwrap(),
-            Some(format!("v{i}").into_bytes()),
-            "value k{i} unreadable after reopen with a mismatched num_buckets"
-        );
-    }
-    db.shutdown().unwrap();
-}
-
-#[test]
 fn gc_collects_a_hot_bucket_when_the_namespace_average_is_below_the_trigger() {
     use crate::db::workers::value_log_gc::ValueLogGcTarget;
     // The GC trigger is per-bucket, not just the namespace average: a bucket over the

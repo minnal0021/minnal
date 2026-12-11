@@ -707,3 +707,20 @@ fn live_and_garbage_always_sum_to_total() -> Result<()> {
     }
     Ok(())
 }
+
+/// A key's bucket depends on the bucket count, so a log opened with fewer
+/// buckets than its files belong to would read the keys of the others as
+/// missing: the open fails instead.
+#[test]
+fn a_sharded_log_refuses_fewer_buckets_than_its_files_hold() -> Result<()> {
+    use super::sharded::{ShardedValueLog, ShardedValueLogError};
+    let dir = TempDir::new()?;
+    drop(ShardedValueLog::open(dir.path(), 3, SEG).unwrap());
+    assert_eq!(ValueLog::buckets_on_disk(dir.path())?, 3);
+    assert!(matches!(
+        ShardedValueLog::open(dir.path(), 2, SEG),
+        Err(ShardedValueLogError::BucketCountMismatch { found: 3, expected: 2, .. })
+    ));
+    assert_eq!(ShardedValueLog::open(dir.path(), 3, SEG).unwrap().num_buckets(), 3);
+    Ok(())
+}

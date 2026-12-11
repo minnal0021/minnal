@@ -57,7 +57,9 @@ impl MaintenanceStore {
     /// A key that does not decode is logged and left alone: nothing written
     /// here produces one.
     pub(crate) async fn open(db: &AsyncDb) -> Result<Self, LifecycleError> {
-        let ns = db.namespace(MAINTENANCE_NAMESPACE.to_owned()).await?;
+        let ns = db
+            .namespace_with(MAINTENANCE_NAMESPACE.to_owned(), crate::NamespaceOptions::small())
+            .await?;
         let mut map = BTreeMap::new();
         for (key, value) in ns.scan_prefix(Vec::new()).await? {
             match JobKey::from_bytes(&key) {

@@ -98,11 +98,12 @@ max_capacity = 100_000
 # ---------------------------------------------------------------------------
 [sharding]
 
-# Number of independent shards for the value log and LSM tree.
-# Higher values reduce lock contention under concurrent write workloads; each
-# store holds two open files per bucket. Between 1 and 2^32. Fixed when the
-# database is created: an existing database keeps the count it was created
-# with, whatever is set here.
+# Number of independent shards for the value log and LSM tree of a new
+# namespace. Higher values reduce lock contention under concurrent write
+# workloads; each namespace holds two open files per bucket. Between 1 and
+# 2^32. Each namespace keeps the count it was created with, so a change applies
+# to namespaces created later only. The engine's small system namespaces have
+# one bucket whatever is set here.
 num_buckets = 8
 
 # ---------------------------------------------------------------------------
@@ -302,9 +303,9 @@ segment_size_bytes = 67_108_864   # 64 MiB
 # GC: a segment is the unit GC reclaims, so its size bounds how much survivor
 # data a single pass may have to rewrite.
 #
-# Unlike sharding.num_buckets, this is NOT fixed at creation: a segment's size is
-# not encoded in any value pointer, so existing segments keep the size they were
-# written at and new ones simply use whatever is configured now.
+# Unlike a namespace's bucket count, this is NOT fixed at creation: a segment's
+# size is not encoded in any value pointer, so existing segments keep the size
+# they were written at and new ones simply use whatever is configured now.
 segment_size_bytes = 268_435_456   # 256 MiB
 
 # Re-verify each value's CRC32 checksum on every read.

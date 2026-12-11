@@ -271,7 +271,10 @@ pub struct DbConfig {
     pub sync_config: SyncConfig,
     pub scheduled_task_config: ScheduledTaskConfig,
     pub lsm_config: LSMConfig,
-    /// Number of sharding buckets for value log and LSM.
+    /// Buckets the value log and the LSM tree of a namespace are split into,
+    /// for a namespace created without a count of its own
+    /// ([`NamespaceOptions`](crate::NamespaceOptions)). Each namespace keeps
+    /// the count it was created with.
     pub num_buckets: usize,
     /// Maximum number of entries (including tombstones) in the in-memory skip list.
     pub skip_list_capacity: usize,

@@ -14,23 +14,28 @@ use crate::db::database::Database;
 use crate::db::error::Result;
 use crate::kv_store::KVStore;
 use crate::namespace::catalog::{CATALOG_NAMESPACE, CatalogWrite};
-use crate::namespace::{NamespaceId, NamespaceRegistry};
+use crate::namespace::{CATALOG_BUCKETS, NamespaceId, NamespaceRegistry};
 
 impl Database {
-    /// Open one namespace's store from its directory, with the settings every
-    /// store shares.
+    /// Open one namespace's store from its directory, with its own bucket
+    /// count and TTL and the settings every store shares. The one place a
+    /// store is opened.
     pub(in crate::db) fn open_store_files(
         db_path: &Path,
         config: &DbConfig,
         ns_id: NamespaceId,
         name: &str,
+        buckets: usize,
         ttl: Option<std::time::Duration>,
     ) -> Result<KVStore> {
         let kv_store = KVStore::open_with_ttl(
             ns_id,
             name,
             &crate::layout::namespace_data_dir(db_path, name),
-            config.lsm_config.clone(),
+            crate::storage::lsm::tree::LSMConfig {
+                num_buckets: buckets,
+                ..config.lsm_config.clone()
+            },
             config.sync_config,
             config.segment_size_bytes,
             ttl,
@@ -42,13 +47,13 @@ impl Database {
     /// Open the catalog's store: a fixed name and id, so it opens before
     /// anything is read.
     pub(in crate::db) fn open_catalog_store(db_path: &Path, config: &DbConfig) -> Result<KVStore> {
-        Self::open_store_files(db_path, config, NamespaceId::CATALOG, CATALOG_NAMESPACE, None)
+        Self::open_store_files(db_path, config, NamespaceId::CATALOG, CATALOG_NAMESPACE, CATALOG_BUCKETS, None)
     }
 
     /// Share the engine's sequence counter, a store's own counters and the
-    /// index-gap sink with a store opened at open time. Must happen before
-    /// recovery replays into it.
-    fn prepare_opened_store(&self, kv_store: &KVStore) {
+    /// index-gap sink with a store just opened. Must happen before anything
+    /// is written to it, recovery's replay included.
+    pub(in crate::db) fn prepare_opened_store(&self, kv_store: &KVStore) {
         kv_store.set_seq_counter(self.next_seq.clone());
         kv_store.set_metrics(Arc::new(crate::metrics::EngineMetrics::default()));
         kv_store.set_index_gap_sink(Some(
@@ -107,26 +112,30 @@ impl Database {
     /// Replace the registry with the one the catalog describes.
     fn load_registry(&self) -> Result<()> {
         let catalog = self.get_store(NamespaceId::CATALOG)?;
-        let registry = NamespaceRegistry::from_catalog(catalog.scan_prefix_batch(&[])?)?;
+        let registry = NamespaceRegistry::from_catalog(catalog.scan_prefix_batch(&[])?, self.config.num_buckets)?;
         info!("[catalog] {} namespaces", registry.list().len());
         *self.registry.write() = registry;
         Ok(())
     }
 
     /// Open the store of every namespace the registry lists (the catalog's is
-    /// open already), each with its saved TTL.
+    /// open already), each with its saved bucket count and TTL.
     fn open_registered_stores(&self) -> Result<()> {
-        let namespaces: Vec<(String, NamespaceId, Option<std::time::Duration>)> = {
+        type Opening = (String, NamespaceId, usize, Option<std::time::Duration>);
+        let namespaces: Vec<Opening> = {
             let registry = self.registry.read();
             registry
                 .list()
                 .into_iter()
                 .filter(|&(_, id)| id != NamespaceId::CATALOG)
-                .map(|(name, id)| (name.to_owned(), id, registry.ttl_config(id).map(|(ttl, _)| ttl)))
+                .map(|(name, id)| {
+                    let buckets = registry.buckets(id).expect("every listed namespace has a bucket count");
+                    (name.to_owned(), id, buckets, registry.ttl_config(id).map(|(ttl, _)| ttl))
+                })
                 .collect()
         };
-        for (name, ns_id, ttl) in namespaces {
-            let kv_store = Self::open_store_files(&self.db_path, &self.config, ns_id, &name, ttl)?;
+        for (name, ns_id, buckets, ttl) in namespaces {
+            let kv_store = Self::open_store_files(&self.db_path, &self.config, ns_id, &name, buckets, ttl)?;
             self.prepare_opened_store(&kv_store);
             self.stores.write().insert(ns_id, Arc::new(kv_store));
         }

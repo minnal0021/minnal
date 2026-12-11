@@ -102,7 +102,8 @@ impl AuditLog {
     /// Open the log (creating its namespace in a new database), its records
     /// kept for `retention`.
     pub(crate) async fn open(db: &AsyncDb, retention: Duration) -> Result<Self, crate::KVError> {
-        let ns = db.namespace_with_ttl(AUDIT_NAMESPACE.to_owned(), retention, MAX_DELETES_PER_RUN).await?;
+        let options = crate::NamespaceOptions::small().with_ttl(retention, MAX_DELETES_PER_RUN);
+        let ns = db.namespace_with(AUDIT_NAMESPACE.to_owned(), options).await?;
         // A random start, so records of another run of the database do not
         // collide with this one's.
         let mut bytes = [0u8; 8];
