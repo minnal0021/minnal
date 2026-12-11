@@ -3,6 +3,8 @@
 MinnalDB is an embedded, high-performance key-value store written in Rust. Its defining characteristic is that it stores keys and values *separately* — keys live in a small, cheaply-compacted LSM tree, while values live in an append-only log alongside it. This design, taken from the [WiscKey paper](https://www.usenix.org/conference/fast16/technical-sessions/presentation/lu), keeps write amplification low even for large values. The name *minnal* (மின்னல்) means "lightning" in Tamil.
 
 > **Platform support:** Linux and macOS only. Windows is not supported — the WAL relies on Unix positional I/O (`pread`/`pwrite`) for safe concurrent access without a global file lock.
+>
+> **Open files:** the engine keeps many files open while it runs: each store's namespaces hold two files per storage bucket (16 with the default 8 buckets), even when empty, and a semantic store has seven namespaces. That is more than the default per-process limit allows on macOS (256). So the first database a process opens raises the process's *soft* open-file limit to its hard limit (on macOS, to the kernel's per-process maximum, `kern.maxfilesperproc`), and logs the change. If the hard limit itself is low, raise it before starting (`ulimit -Hn`, or the service manager's setting).
 
 > **Just want to use it?** This document is the engine's internal design
 > reference — it walks through the storage internals in depth. If you want to

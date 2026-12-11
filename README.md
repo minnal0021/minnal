@@ -14,6 +14,8 @@ It works in **two ways**, from the same engine:
 For a hands-on server walkthrough — build, bulk-load, and every endpoint — see the **[Quickstart & Usage Guide](QUICKSTART.md)**.
 
 > **Platform support:** Linux and macOS only. Windows is not supported — the storage engine relies on Unix positional I/O (`pread`/`pwrite`) and the server requires POSIX signals.
+>
+> **Open files:** the engine keeps many files open while it runs: each store's namespaces hold two files per storage bucket (16 with the default 8 buckets), even when empty, and a semantic store has seven namespaces. That is more than the default per-process limit allows on macOS (256). So the first database a process opens raises the process's *soft* open-file limit to its hard limit (on macOS, to the kernel's per-process maximum, `kern.maxfilesperproc`), and logs the change. If the hard limit itself is low, raise it before starting (`ulimit -Hn`, or the service manager's setting).
 
 > **Companion UI:** [minnal0021/minnal_ui](https://github.com/minnal0021/minnal_ui) is a lightweight web UI that can be used to drive the minnal doc store.
 

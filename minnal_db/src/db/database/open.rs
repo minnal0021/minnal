@@ -75,6 +75,9 @@ fn any_level1_data(db_path: &Path) -> std::io::Result<bool> {
 impl Database {
     /// Open a multi-namespace database at the given path
     pub fn open(db_path: &Path, mut config: DbConfig) -> Result<Self> {
+        // Each namespace holds files open for as long as it runs, more than
+        // the default soft limit allows on macOS (256) for a few stores.
+        crate::support::open_file_limit::raise_open_file_limit();
         std::fs::create_dir_all(db_path)?;
 
         // Detect existing bucket count from the default namespace's value logs
