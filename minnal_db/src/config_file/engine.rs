@@ -53,8 +53,9 @@ impl Default for MemtableSection {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShardingSection {
-    /// Buckets the value log and the LSM tree are each split into. Fixed when
-    /// the database is created: an existing database keeps its own count.
+    /// Buckets the value log and the LSM tree of a new namespace are each
+    /// split into. Each namespace keeps the count it was created with, so a
+    /// change applies to namespaces created later only.
     pub num_buckets: usize,
 }
 
@@ -272,9 +273,8 @@ impl super::ConfigFile {
     /// worker's timer, a zero memtable capacity divides by zero on the first
     /// write), or quietly misbehave (GC thresholds out of order).
     pub(super) fn validate_engine(&self) -> Result<(), String> {
-        let n = self.sharding.num_buckets;
-        if n == 0 || n > u32::MAX as usize + 1 {
-            return Err(format!("sharding.num_buckets must be between 1 and 2^32, got {n}"));
+        if let Some(problem) = crate::namespace::bucket_count_problem(self.sharding.num_buckets) {
+            return Err(format!("sharding.num_buckets: {problem}"));
         }
         if self.memtable.max_capacity == 0 {
             return Err("memtable.max_capacity must be at least 1".into());

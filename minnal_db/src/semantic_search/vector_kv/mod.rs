@@ -130,6 +130,11 @@ pub const COMPANION_SUFFIXES: [&str; 6] = crate::namespace::VECTOR_COMPANION_SUF
 /// it goes with the data and re-enabling starts from the root.
 pub const VECTOR_DATA_SUFFIXES: [&str; 6] = COMPANION_SUFFIXES;
 
+/// The companions that hold the partition (centres, postings, journal): small,
+/// written only by partition maintenance and read when a partition loads, never
+/// by a search, so each is created with one bucket.
+const PARTITION_SUFFIXES: [&str; 3] = ["_ivf_centres", "_ivf_postings", "_ivf_journal"];
+
 /// Every companion namespace name of `namespace`.
 pub fn companion_namespaces(namespace: &str) -> Vec<String> {
     COMPANION_SUFFIXES.iter().map(|suffix| format!("{namespace}{suffix}")).collect()
@@ -141,8 +146,13 @@ pub fn companion_namespaces(namespace: &str) -> Vec<String> {
 /// nothing that outlives it can bring them back. Call it before writing vectors
 /// to a raw namespace; [`init_ivf`] does.
 pub async fn create_vector_namespaces(db: &AsyncDb, namespace: &str) -> Result<(), crate::KVError> {
-    for name in companion_namespaces(namespace) {
-        db.namespace(name).await?;
+    for suffix in COMPANION_SUFFIXES {
+        let options = if PARTITION_SUFFIXES.contains(&suffix) {
+            crate::NamespaceOptions::small()
+        } else {
+            crate::NamespaceOptions::default()
+        };
+        db.namespace_with(format!("{namespace}{suffix}"), options).await?;
     }
     Ok(())
 }

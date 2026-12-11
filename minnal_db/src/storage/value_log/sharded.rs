@@ -20,6 +20,10 @@ pub enum ShardedValueLogError {
     ValueLogError(#[from] super::ValueLogError),
     #[error("Invalid bucket index: {0}")]
     InvalidBucket(u32),
+    /// The directory holds files of more buckets than the log was opened with:
+    /// every key in them would be looked up in the wrong bucket.
+    #[error("the value log in {path} holds files of {found} buckets, but was opened with {expected}")]
+    BucketCountMismatch { path: String, found: usize, expected: usize },
 }
 
 impl ShardedValueLogError {
@@ -119,9 +123,21 @@ pub struct ShardedValueLog {
 
 impl ShardedValueLog {
     /// Open (or create) the value log for every bucket under `base_path`.
+    ///
+    /// Fails if the directory holds files of more buckets than `num_buckets`:
+    /// a key's bucket depends on the count, so opened with fewer, the keys in
+    /// the others would read as missing.
     pub fn open<P: AsRef<Path>>(base_path: P, num_buckets: usize, segment_size: u64) -> Result<Self> {
         let base_path = base_path.as_ref().to_path_buf();
         std::fs::create_dir_all(&base_path)?;
+        let found = ValueLog::buckets_on_disk(&base_path)?;
+        if found > num_buckets {
+            return Err(ShardedValueLogError::BucketCountMismatch {
+                path: base_path.display().to_string(),
+                found,
+                expected: num_buckets,
+            });
+        }
 
         let mut logs = Vec::with_capacity(num_buckets);
         let mut bucket_write_locks = Vec::with_capacity(num_buckets);

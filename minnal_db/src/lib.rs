@@ -238,6 +238,8 @@ pub use kv_store::index_set::RowToKeyFn;
 pub use namespace::DEFAULT_NAMESPACE_ID;
 /// A namespace's identity: a 64-bit id from the system catalog's counter, never reused.
 pub use namespace::{BadNamespaceId, NamespaceId};
+/// How [`AsyncDb::namespace_with`] creates a namespace: its bucket count and TTL.
+pub use namespace::{NamespaceOptions, SMALL_NAMESPACE_BUCKETS};
 
 /// Name and ID for the system-wide namespace (always present, never removable).
 pub use namespace::{SYSTEM_NAMESPACE, SYSTEM_NAMESPACE_ID};

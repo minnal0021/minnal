@@ -1,6 +1,5 @@
 //! Test-only: simulated crashes and power loss.
 
-use super::open::open_main_wal;
 use super::*;
 use crate::namespace::NamespaceId;
 
@@ -26,87 +25,11 @@ impl Database {
         self.mark_crashed();
     }
 
+    /// Open with main-WAL segments of `wal_segment_size` bytes, smaller than
+    /// a config may name.
     #[cfg(test)]
-    pub(crate) fn open_with_wal_segment_size(db_path: &Path, mut config: DbConfig, wal_segment_size: u64) -> Result<Self> {
-        std::fs::create_dir_all(db_path)?;
-
-        let default_vlog_dir =
-            crate::layout::namespace_value_log_dir(&crate::layout::namespace_data_dir(db_path, crate::namespace::DEFAULT_NAMESPACE));
-        if default_vlog_dir.exists() {
-            let existing_count = Self::detect_bucket_count(&default_vlog_dir);
-            if existing_count > 0 && existing_count != config.num_buckets {
-                config.num_buckets = existing_count;
-            }
-        }
-
-        config.lsm_config.num_buckets = config.num_buckets;
-        config.lsm_config.skip_list_capacity = config.skip_list_capacity;
-
-        let (wal, wal_metadata, wal_metadata_path, next_seq_start) =
-            open_main_wal(db_path, u32::try_from(wal_segment_size).expect("a test segment size fits u32"))?;
-        let next_seq = Arc::new(AtomicU64::new(next_seq_start));
-
-        let wal_metadata = Arc::new(RwLock::new(wal_metadata));
-        let pending_wal_flushes = Arc::new(RwLock::new(BTreeMap::new()));
-        let wal_flush_observer = Arc::new(WalPersistObserver::new(
-            Arc::clone(&wal),
-            Arc::clone(&wal_metadata),
-            wal_metadata_path.clone(),
-            Arc::clone(&pending_wal_flushes),
-            Arc::clone(&next_seq),
-        ));
-
-        let index_manager = IndexManager::open(db_path)?;
-        let mut stores = HashMap::new();
-        stores.insert(NamespaceId::CATALOG, Arc::new(Self::open_catalog_store(db_path, &config)?));
-
-        let fail_log_dir = config.fail_log_dir.clone().unwrap_or_else(|| db_path.join("fail_logs"));
-
-        // The engine-wide counters, shared with the vector index WAL.
-        let metrics = Arc::new(crate::metrics::EngineMetrics::default());
-        let vector_index_wal = Arc::new(Self::open_vector_index_wal(db_path, &metrics)?);
-
-        // One write-buffer budget for every field index of this database.
-        let index_overlay_budget = Arc::new(crate::field_index::IndexOverlayBudget::new(
-            config.threshold_config.index_overlay_soft_bytes,
-            config.threshold_config.index_overlay_hard_bytes,
-        ));
-        let db = Self {
-            db_path: db_path.to_path_buf(),
-            config,
-            wal,
-            wal_metadata,
-            wal_flush_observer,
-            pending_wal_flushes,
-            wal_gc_in_progress: Arc::new(AtomicBool::new(false)),
-            vector_index_wal,
-            registry: RwLock::new(NamespaceRegistry::new()),
-            namespace_create_lock: Mutex::new(()),
-            index_activate_lock: Mutex::new(()),
-            stores: RwLock::new(stores),
-            closed: Arc::new(AtomicBool::new(false)),
-            wal_gc_worker: Arc::new(tokio::sync::RwLock::new(None)),
-            lsm_compaction_worker: Arc::new(tokio::sync::RwLock::new(None)),
-            value_log_gc_worker: Arc::new(tokio::sync::RwLock::new(None)),
-            lsm_compaction_sender: Arc::new(parking_lot::RwLock::new(None)),
-            index_checkpoint_trigger: Arc::new(parking_lot::RwLock::new(None)),
-            index_overlay_budget,
-            rejected_index_updates: Arc::new(crate::db::indexing::manager::RejectedUpdateBuffer::default()),
-            no_wal_pending: parking_lot::Mutex::new(std::collections::HashSet::new()),
-            ttl_worker: Arc::new(tokio::sync::RwLock::new(None)),
-            index_manager,
-            index_checkpoint_worker: Arc::new(tokio::sync::RwLock::new(None)),
-            index_apply_worker: Arc::new(tokio::sync::RwLock::new(None)),
-            index_apply_waker: Arc::new(parking_lot::RwLock::new(None)),
-            index_checkpoints: Default::default(),
-            next_seq,
-            fail_log_dir,
-            metrics,
-            #[cfg(test)]
-            catalog_flush_paused: AtomicBool::new(false),
-        };
-
-        db.finish_open()
+    pub(crate) fn open_with_wal_segment_size(db_path: &Path, config: DbConfig, wal_segment_size: u64) -> Result<Self> {
+        Self::open_with_wal_segment(db_path, config, u32::try_from(wal_segment_size).expect("a test segment size fits u32"))
     }
 
     /// Test hook: the key-stripe lock `key` takes in `namespace_id`.

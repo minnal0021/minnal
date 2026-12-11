@@ -28,6 +28,11 @@ pub enum KVError {
     VectorIndexWal(#[from] VectorIndexWalError),
     #[error("Database is closed")]
     DatabaseClosed,
+    /// A namespace was asked for with a bucket count other than the one it was
+    /// created with ([`NamespaceOptions::buckets`](crate::NamespaceOptions)).
+    /// The count is fixed at creation: a key's bucket depends on it.
+    #[error("namespace '{namespace}' has {has} buckets, not the {requested} asked for")]
+    BucketCountMismatch { namespace: String, has: usize, requested: usize },
     /// The main WAL has stopped accepting writes until the database is
     /// reopened, because what is on disk may no longer match what it reports
     /// (a failed save of its retirement progress could not be rolled back).

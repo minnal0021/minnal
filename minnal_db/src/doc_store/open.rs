@@ -166,10 +166,9 @@ impl DocStoreBuilder {
         let maintenance = Arc::new(MaintenanceStore::open(&db).await?);
         let audit = Arc::new(AuditLog::open(&db, self.audit_retention).await?);
         let metrics_ns = db
-            .namespace_with_ttl(
+            .namespace_with(
                 crate::metrics::METRICS_NAMESPACE.to_owned(),
-                self.metrics.retention,
-                super::metrics::METRICS_MAX_DELETES_PER_RUN,
+                crate::NamespaceOptions::small().with_ttl(self.metrics.retention, super::metrics::METRICS_MAX_DELETES_PER_RUN),
             )
             .await?;
 

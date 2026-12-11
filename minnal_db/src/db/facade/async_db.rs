@@ -1,7 +1,7 @@
 //! The async entry point, [`AsyncDb`], and its background workers.
 
 use super::*;
-use crate::namespace::NamespaceId;
+use crate::namespace::{NamespaceId, NamespaceOptions};
 
 // ── AsyncDb ────────────────────────────────────────────────────────────
 
@@ -489,20 +489,49 @@ impl AsyncDb {
 
     // ── Namespaces ────────────────────────────────────────────────────
 
-    /// Get or create a namespace and return an async scoped handle.
+    /// Get or create a namespace and return an async scoped handle. A new
+    /// namespace has the database's default bucket count.
     pub async fn namespace(&self, name: String) -> Result<AsyncNamespace> {
+        self.namespace_with(name, NamespaceOptions::default()).await
+    }
+
+    /// Get or create a namespace, created with `options`, and return an async
+    /// scoped handle.
+    ///
+    /// The bucket count is chosen when the namespace is created and never
+    /// changes: asking for an existing namespace with another count fails with
+    /// [`KVError::BucketCountMismatch`]. A TTL applies to an existing namespace
+    /// too (see [`namespace_with_ttl`](Self::namespace_with_ttl)).
+    pub async fn namespace_with(&self, name: String, options: NamespaceOptions) -> Result<AsyncNamespace> {
         let db = self.inner.clone();
         let name_clone = name.clone();
         let (ns_id, store) = tokio::task::spawn_blocking(move || -> Result<(NamespaceId, Arc<KVStore>)> {
-            let ns_id = match db.inner.get_namespace_id(&name_clone) {
-                Some(id) => id,
-                None => db.inner.create_namespace(&name_clone)?,
-            };
+            let ns_id = db.inner.namespace_id_or_create(&name_clone, &options)?;
             let store = db.inner.get_store_by_name(&name_clone)?;
             Ok((ns_id, store))
         })
         .await
         .map_err(|e| KVError::Io(std::io::Error::other(e)))??;
+
+        if let Some((ttl, max_deletes_per_run)) = options.ttl {
+            // Get-or-create, so record the config, (re)start the worker, and log
+            // only when the config is new or changed. Otherwise a plain "get" of
+            // a TTL namespace — which the admin REST endpoints do on every
+            // request — would rewrite the catalog record and log "TTL registered"
+            // on each access. The recorded config (restored on the next open) is
+            // the source of truth the worker reads.
+            let already_registered = self.inner.inner.registry.read().ttl_config(ns_id) == Some((ttl, max_deletes_per_run));
+            if !already_registered {
+                self.inner.inner.update_registry(|r| r.set_ttl_config(ns_id, ttl, max_deletes_per_run))?;
+                self.ensure_ttl_worker().await;
+                info!(
+                    "[AsyncDb] TTL registered for namespace '{}' (ttl={}s, max_deletes={})",
+                    name,
+                    ttl.as_secs(),
+                    max_deletes_per_run
+                );
+            }
+        }
 
         Ok(AsyncNamespace {
             ns_id,
@@ -543,44 +572,10 @@ impl AsyncDb {
     /// Records in this namespace will be automatically expired after `ttl` by the
     /// single global TTL worker, capped at `max_deletes_per_run` deletions per
     /// pass. The first TTL namespace starts that worker; subsequent ones just
-    /// register with it.
+    /// register with it. A new namespace has the database's default bucket count.
     pub async fn namespace_with_ttl(&self, name: String, ttl: Duration, max_deletes_per_run: usize) -> Result<AsyncNamespace> {
-        let db = self.inner.clone();
-        let name_clone = name.clone();
-        let (ns_id, store) = tokio::task::spawn_blocking(move || -> Result<(NamespaceId, Arc<KVStore>)> {
-            let ns_id = match db.inner.get_namespace_id(&name_clone) {
-                Some(id) => id,
-                None => db.inner.create_namespace_with_ttl(&name_clone, Some(ttl))?,
-            };
-            let store = db.inner.get_store_by_name(&name_clone)?;
-            Ok((ns_id, store))
-        })
-        .await
-        .map_err(|e| KVError::Io(std::io::Error::other(e)))??;
-
-        // `namespace_with_ttl` is get-or-create, so re-persist the config, (re)start
-        // the worker, and log only when the config is actually new or changed.
-        // Otherwise a plain "get" of an already-registered TTL namespace — which the
-        // admin REST endpoints do on every request — would rewrite the catalog record
-        // and emit a spurious "TTL registered" line on each access. The persisted
-        // config (restored on the next open) is the source of truth the worker reads.
-        let already_registered = self.inner.inner.registry.read().ttl_config(ns_id) == Some((ttl, max_deletes_per_run));
-        if !already_registered {
-            self.inner.inner.update_registry(|r| r.set_ttl_config(ns_id, ttl, max_deletes_per_run))?;
-            self.ensure_ttl_worker().await;
-            info!(
-                "[AsyncDb] TTL registered for namespace '{}' (ttl={}s, max_deletes={})",
-                name,
-                ttl.as_secs(),
-                max_deletes_per_run
-            );
-        }
-
-        Ok(AsyncNamespace {
-            ns_id,
-            store,
-            db: self.inner.clone(),
-        })
+        self.namespace_with(name, NamespaceOptions::default().with_ttl(ttl, max_deletes_per_run))
+            .await
     }
 
     pub fn list_namespaces(&self) -> Vec<(String, NamespaceId)> {

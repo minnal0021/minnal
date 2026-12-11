@@ -30,8 +30,9 @@ opening and recovery use it.
 
 All three always exist. `system_catalog`'s name (so its directory,
 `ns_system_catalog/`) and its id are compiled in, so it is opened before
-anything else is read. It cannot be removed, has no TTL and no field
-indexes, and is written only by the registry, always WAL-backed. The doc
+anything else is read; for the same reason its bucket count is compiled in
+too (one bucket, as `system` has). It cannot be removed, has no TTL and no
+field indexes, and is written only by the registry, always WAL-backed. The doc
 store refuses store names starting with `system_`, so no REST call can
 reach it.
 
@@ -40,11 +41,13 @@ reach it.
 | Key | Value |
 |---|---|
 | `next_id` | the next id to hand out (u64, little-endian) |
-| `ns/{name}` | the namespace's id and TTL settings (lifetime, deletes per pass) |
+| `ns/{name}` | the namespace's id, bucket count and TTL settings (lifetime, deletes per pass) |
 | `field/{ns_id}/{field_name}` | the field's id, value type and `dropped` flag |
 
 Record values start with a version byte, then an rkyv payload read with
-validation. `ns_id` in a field key is 8 big-endian bytes, so one namespace's
+validation. The bucket count is chosen when the namespace is created and
+never changes, since a key's bucket depends on it; every store opens with the
+count its record holds (see `Per-Namespace-Buckets-Design.md`). `ns_id` in a field key is 8 big-endian bytes, so one namespace's
 fields are one prefix scan. The record layout lives in one module,
 `src/namespace/catalog.rs`.
 

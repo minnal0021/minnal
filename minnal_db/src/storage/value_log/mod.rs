@@ -232,6 +232,25 @@ impl ValueLog {
         name.strip_prefix(&format!("value_log_{bucket}.seg"))?.parse::<u32>().ok()
     }
 
+    /// How many buckets the files in `dir` belong to: one more than the
+    /// highest bucket a segment or metadata file names (`value_log_{bucket}.…`),
+    /// 0 for none. Every bucket creates its files when it is opened.
+    pub(crate) fn buckets_on_disk(dir: &Path) -> std::io::Result<usize> {
+        let mut buckets = 0;
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            let bucket = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("value_log_"))
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|b| b.parse::<u32>().ok());
+            if let Some(b) = bucket {
+                buckets = buckets.max(b as usize + 1);
+            }
+        }
+        Ok(buckets)
+    }
+
     /// Refuse a segment written in another format. A file shorter than the
     /// segment header holds no records (a crash between creating it and writing
     /// the header), so there is nothing to misread and it is let through.

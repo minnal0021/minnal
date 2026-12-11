@@ -153,7 +153,7 @@ impl SchemaStore {
     /// schema it holds. Call once the database is open, before anything reads a
     /// schema.
     pub(crate) async fn open(db: &AsyncDb) -> Result<Self, DocStoreError> {
-        let ns = db.namespace(SCHEMA_NAMESPACE.to_owned()).await?;
+        let ns = db.namespace_with(SCHEMA_NAMESPACE.to_owned(), crate::NamespaceOptions::small()).await?;
         let mut map = HashMap::new();
         for (key, value) in ns.scan_prefix(Vec::new()).await? {
             let name = String::from_utf8_lossy(&key).into_owned();
@@ -603,6 +603,7 @@ mod tests {
     async fn an_unreadable_stored_schema_fails_the_open() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(dir.path()).await;
+        SchemaStore::open(&db).await.unwrap(); // creates its namespace
         let ns = db.namespace(SCHEMA_NAMESPACE.to_owned()).await.unwrap();
         ns.put(b"broken".to_vec(), br#"{"store_type":"doc","namespace":"broken","bogus":1}"#.to_vec())
             .await

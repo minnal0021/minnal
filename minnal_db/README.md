@@ -3,6 +3,8 @@
 MinnalDB is an embedded, high-performance key-value store written in Rust. Its defining characteristic is that it stores keys and values *separately* — keys live in a small, cheaply-compacted LSM tree, while values live in an append-only log alongside it. This design, taken from the [WiscKey paper](https://www.usenix.org/conference/fast16/technical-sessions/presentation/lu), keeps write amplification low even for large values. The name *minnal* (மின்னல்) means "lightning" in Tamil.
 
 > **Platform support:** Linux and macOS only. Windows is not supported — the WAL relies on Unix positional I/O (`pread`/`pwrite`) for safe concurrent access without a global file lock.
+>
+> **Open files:** the engine keeps many files open while it runs: each namespace holds two files per storage bucket, even when empty. The engine's small system namespaces have one bucket each; a store and the namespaces its writes and searches use have the default 8 (16 files each). A fresh API server holds about 60 descriptors, a document store adds 16, plus 4 per field index (and 3 for the row map of a store whose keys are not u64), and a semantic store about 70. With a few stores that passes the default per-process limit on macOS (256). So the first database a process opens raises the process's *soft* open-file limit to its hard limit (on macOS, to the kernel's per-process maximum, `kern.maxfilesperproc`), and logs the change. If the hard limit itself is low, raise it before starting (`ulimit -Hn`, or the service manager's setting).
 
 > **Just want to use it?** This document is the engine's internal design
 > reference — it walks through the storage internals in depth. If you want to
@@ -48,7 +50,7 @@ WiscKey's answer is to **keep only keys (and pointers to their values) in the LS
 
 MinnalDB takes this separation as its foundation and builds four things on top of it:
 
-- **A sharded value log** — values are spread across a configurable number of buckets (`num_buckets`, fixed at creation) so I/O and garbage collection can run in parallel.
+- **A sharded value log** — each namespace's values are spread across a number of buckets, chosen when the namespace is created (`num_buckets` by default), so I/O and garbage collection can run in parallel.
 - **A sharded LSM** — each bucket has its own L1 SSTable, avoiding a single-file write bottleneck.
 - **Multi-namespace isolation** — many independent keyspaces coexist in one database.
 - **Epoch-tracked records** — every value carries a timestamp in its record header. TTL expiry is opt-in: it only kicks in for namespaces given a TTL, where a background worker uses these timestamps to expire stale records.
@@ -126,7 +128,7 @@ A few things are worth pulling out of the diagram, because they shape everything
 - **A write fans out into two stores.** The LSM tree records the *key* and a pointer; the value log holds the *value*. A read reverses this: find the pointer in the LSM, then follow it into the value log.
 - **Background workers do the slow work off the critical path** — compaction, garbage collection, WAL cleanup, and TTL expiry all run on their own schedules so foreground reads and writes stay fast. Each is a single task for the whole database that visits every namespace in turn.
 
-> **A note on bucket count.** Throughout this document we use **8 buckets** as a concrete example, because that is the default. The count is actually set by `num_buckets`, fixed once at database creation, and everything that is "8-wide" here — the value-log shards, the L1 SSTables, and bucket routing — scales to whatever you configure.
+> **A note on bucket count.** Throughout this document we use **8 buckets** as a concrete example, because that is the default. Each namespace has its own count, chosen when it is created and fixed after: `num_buckets` unless the creator asks for another (the engine gives its small system namespaces one bucket). Everything that is "8-wide" here — the value-log shards, the L1 SSTables, and bucket routing — scales to the namespace's count.
 
 ---
 
@@ -464,9 +466,9 @@ bits  0–31   value_len     (u32, so a read is one exactly-sized pread)
 
 A namespace is a fully isolated keyspace inside a single database instance — the mechanism for keeping, say, documents and their vector embeddings in separate logical stores without opening separate databases.
 
-**Each namespace is self-contained.** It has its own LSM tree (skip list, L0 files, L1 SSTables), its own sharded value log (`num_buckets` shards), and its own on-disk directory at `<db_path>/ns_<name>/`. Keys in one namespace are invisible to another. (Maintenance — GC, LSM compaction, and TTL expiry — is run by single global workers that fan out over the namespaces, not one worker per namespace; see [Background Workers](#background-workers).)
+**Each namespace is self-contained.** It has its own LSM tree (skip list, L0 files, L1 SSTables), its own sharded value log, and its own on-disk directory at `<db_path>/ns_<name>/`. Keys in one namespace are invisible to another. (Maintenance — GC, LSM compaction, and TTL expiry — is run by single global workers that fan out over the namespaces, not one worker per namespace; see [Background Workers](#background-workers).)
 
-**Two things are shared across all namespaces:** the single global WAL (each entry tagged with its `namespace_id`), and the **system catalog** — a namespace of its own, `system_catalog`, that records every namespace's name and id, its TTL configuration (`ttl` + `max_deletes_per_run`) and its field indexes. A namespace id (`NamespaceId`) is a 64-bit number handed out by the catalog's counter when the namespace is created, and the counter is saved before the id is used, so an id is **never reused**: a name dropped and created again gets a new id, and the old namespace's WAL records and field-index files can never be taken for the new one's. The `default`, `system` and `system_catalog` namespaces have fixed ids (0, 1 and 2). Because TTL settings are in the catalog, TTL expiry is restored automatically on restart rather than having to be re-declared. At open, the catalog's WAL records are replayed first, since they say which namespaces exist; see [System-Catalog-Design.md](docs/System-Catalog-Design.md).
+**Two things are shared across all namespaces:** the single global WAL (each entry tagged with its `namespace_id`), and the **system catalog** — a namespace of its own, `system_catalog`, that records every namespace's name and id, its bucket count, its TTL configuration (`ttl` + `max_deletes_per_run`) and its field indexes. A namespace id (`NamespaceId`) is a 64-bit number handed out by the catalog's counter when the namespace is created, and the counter is saved before the id is used, so an id is **never reused**: a name dropped and created again gets a new id, and the old namespace's WAL records and field-index files can never be taken for the new one's. The `default`, `system` and `system_catalog` namespaces have fixed ids (0, 1 and 2). Because TTL settings are in the catalog, TTL expiry is restored automatically on restart rather than having to be re-declared. The bucket count is there because a key's bucket depends on it: a namespace is always reopened with the count it was created with, and opening a value log with fewer buckets than its files hold fails rather than reading keys from the wrong bucket. The catalog itself always has one bucket, since it is opened before any record can be read. At open, the catalog's WAL records are replayed first, since they say which namespaces exist; see [System-Catalog-Design.md](docs/System-Catalog-Design.md).
 
 **Dropping a namespace** (`remove_namespace`) reclaims its storage and is carefully ordered so that it is crash-safe:
 
@@ -737,7 +739,7 @@ The knobs that most affect engine behaviour:
 
 | Key | Effect |
 |---|---|
-| `sharding.num_buckets` | Value-log / L1 shard count. **Fixed at creation** — it cannot change once data exists. |
+| `sharding.num_buckets` | Value-log / L1 shard count of a new namespace. Each namespace keeps the count it was created with (it is in its catalog record), so a change applies to namespaces created later only. |
 | `wal.segment_size_bytes` | Size each new WAL segment is created at (default 64 MiB; ≥ 64 KiB, ≤ 4 GiB). A record must fit one segment. **Not** fixed at creation — positions do not encode it. |
 | `value_log.segment_size_bytes` | Size at which a value-log segment is sealed (default 256 MiB; multiple of 4096, ≥ 64 KiB, ≤ 4 GiB). Bigger segments mean fewer files but coarser GC. **Not** fixed at creation — the size is not encoded in any pointer. |
 | `memtable.max_capacity` | SkipList entry limit before a flush is triggered. |
