@@ -84,13 +84,13 @@ pub struct FieldBlobStatsResponse {
 /// live + stale) vs. **live** bytes (what survives compaction), their waste
 /// ratios, and the distinct-value count, alongside the compaction threshold.
 ///
-/// Complements the fleet-wide [`GET /admin/storage/index-waste`](super::admin_storage::index_waste),
+/// Complements the fleet-wide [`GET /admin/storage/index-waste`](crate::routes::admin_storage::index_waste),
 /// which reports only waste *ratios*: this surfaces the absolute blob *growth*
 /// between compactions that a ratio hides: every spill appends each changed
 /// container plus a new directory for its bitmap, leaving the old copies as dead
 /// space, so fields with many values that change often grow fastest. A
 /// large, high-waste `bitmap_logical_bytes` is the signal to force a
-/// [`POST /admin/storage/index-checkpoint`](super::admin_storage::trigger_index_checkpoint).
+/// [`POST /admin/storage/index-checkpoint`](crate::routes::admin_storage::trigger_index_checkpoint).
 ///
 /// Returns `404 Not Found` when the field has no active index (unknown field, or
 /// still building).
