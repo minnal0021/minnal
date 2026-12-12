@@ -574,10 +574,12 @@ where
 /// **Pass 2 — dense (MultiBit):**
 /// 1. Batch-fetch the dense entry for every sparse candidate by `doc_id` in a single
 ///    operation ([`VectorKvStore::get_dense_entries_batch`]).
-/// 2. Score each candidate in parallel with [`MultiBitQuanDotProductEstimator`] against
-///    the single whole-query embedding `query_dense_embedding` (symmetric with the
-///    document's whole-text dense vector). Each [`VectorIndex`] carries its own
-///    `cluster_id`, so the centroid is looked up directly with no separate meta read.
+/// 2. Score each candidate in parallel with
+///    [`MultiBitQuanDotProductEstimator`](crate::semantic_search::index::distance_estimator::MultiBitQuanDotProductEstimator)
+///    against the single whole-query embedding `query_dense_embedding` (symmetric with
+///    the document's whole-text dense vector). Whole-document codes are encoded
+///    against the zero centre, so one estimator scores every document and no
+///    centroid is read.
 /// 3. Sort descending by score and return the top `top_k` entries.
 ///
 /// # Query inputs

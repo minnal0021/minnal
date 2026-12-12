@@ -8,7 +8,7 @@
 //! matches, then scores those as the exact path scores a match (Pass 2). Its
 //! Pass-1 cost grows with the entries it must read to find the matches, which
 //! shrinks as the matches grow. The planner ([`plan`]) estimates both from
-//! the match count and the partition's size and takes the cheaper; [`exact_is_cheaper`]
+//! the match count and the partition's size and takes the cheaper; `exact_is_cheaper`
 //! repeats the estimate between waves with the rate the search measured, so
 //! an inline search that finds the matches sparser than estimated hands over
 //! to the exact path.
@@ -150,7 +150,7 @@ pub(super) fn exact_is_cheaper(matches: usize, target: usize, found: usize, entr
 /// documents: [`search_with_report`](super::search_with_report) with the
 /// predicate checked on each candidate, except that an adaptive search stops
 /// reading, before Pass 2, once scoring every match would cost less than
-/// reading on ([`exact_is_cheaper`]). The outcome then has
+/// reading on (`exact_is_cheaper`). The outcome then has
 /// `switched_to_exact` set and no results, and the caller runs the exact path.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_filtered_with_report<K, F, L>(

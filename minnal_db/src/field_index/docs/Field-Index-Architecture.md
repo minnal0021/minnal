@@ -7,7 +7,7 @@ after a crash. It is meant to be read in order — each section builds on the on
 before it, from the raw bitmap up to the recovery model.
 
 Two parts of `minnal_db` share the work. The bitmap engine itself — `bitmap/mod.rs`,
-`bitmap/container/`, `bitmap/container_map.rs`, `blob_store.rs`, `rowmap.rs`, `bitmap/codec.rs`,
+`bitmap/container/`, `bitmap/container_map.rs`, `blob_store.rs`, `rowmap/`, `bitmap/codec.rs`,
 all under `src/field_index/` — knows nothing about databases. The *lifecycle* around
 it — schema registration, activation, checkpointing, WAL replay — lives in the
 engine (`src/db/database/`, `kv_store/`, `indexing/manager.rs`), which owns one
@@ -116,7 +116,7 @@ documents share a high key and pack into a single container. That packing is the
 entire reason the bitmaps stay small, and it is why dense IDs from the `RowMap`
 are the default.
 
-`RowMap` (`rowmap.rs`) is a per-namespace, memory-mapped sidecar in three
+`RowMap` (`rowmap/`) is a per-namespace, memory-mapped sidecar in three
 parts:
 
 | Part | Backing | Role |

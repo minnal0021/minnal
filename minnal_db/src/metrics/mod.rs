@@ -31,6 +31,11 @@
 //! `support`, so the engine can record into it; the recorder reaches the
 //! database only through its host.
 
+// `operations`, `recorder`, `series` and `Sample` exist only with `doc-store`;
+// keep the links above for the docs built with it, rather than let a build
+// without it fail on them. The all-features doc build still checks them.
+#![cfg_attr(not(feature = "doc-store"), allow(rustdoc::broken_intra_doc_links))]
+
 pub mod catalog;
 pub mod engine;
 pub mod histogram;

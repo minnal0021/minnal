@@ -21,7 +21,7 @@ Provides per-field bitmap indexes over document key-spaces and a predicate query
 | `growable_mmap.rs` | `GrowableMmap` — the growable mapped region shared by `BlobStore` and `RowMap` |
 | `docs/` | Architecture and write-back design docs |
 | `overlay_budget.rs` | `IndexOverlayBudget` — one atomic byte counter per `Database`, shared by every field's overlay, with a soft limit (request a checkpoint) and a hard limit (whoever applies a change, normally the field-index worker, spills that field) |
-| `rowmap.rs` | `RowMap` — per-namespace dense row-ID map (`key↔id` + counter), mmap sidecar |
+| `rowmap/` | `RowMap` — per-namespace dense row-ID map (`key↔id` + counter), mmap sidecar: `mod.rs` (the map, its append-only key bytes and id array), `slot_table.rs` (the `key → id` hash table, rebuilt at every open), `marker.rs` (the checkpoint marker, its commit point), `tests.rs` |
 | `bitmap/codec.rs` | On-disk bitmap encoding: one rkyv blob per `Container` (`encode_container` / `decode_container`) and the checksummed per-bitmap **directory** (`MBD1`: sorted container key → offset, len; `encode_dir` / `decode_dir`) |
 | `bitmap/simd_support/` | SIMD helpers for container set ops (popcount, bitwise, array merge, extract, sum, run-bitset). Each kernel has AVX-512/AVX2 (x86_64, runtime-detected) **and NEON (aarch64/Apple Silicon, baseline, compile-time)** paths plus a scalar fallback; all are unit-tested against the scalar reference. When adding a kernel, provide all three or guard the missing arch with `cfg`. |
 
