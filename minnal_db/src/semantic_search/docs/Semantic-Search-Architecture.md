@@ -572,7 +572,7 @@ Both passes score in parallel on rayon's global thread pool, which every concurr
 - without a bound, p99 latency was 9.7 s;
 - with 4 permits it is 77–85 ms over REST, and no request took over 222 ms even at 64 clients.
 
-Four is where throughput stops rising: from 16 clients up it serves 13–21% more queries per second than 2, and 8 serves at most 2.4% more than 4. The rules for changing it are in `minnal_db/src/semantic_search/CLAUDE.md` → *Concurrency: the scoring gate*.
+Four is where throughput stops rising: from 16 clients up it serves 13–21% more queries per second than 2, and 8 serves at most 2.4% more than 4. The rules for changing it are in `minnal_db/src/semantic_search/service/CLAUDE.md` → *Concurrency: the scoring gate*.
 
 ---
 

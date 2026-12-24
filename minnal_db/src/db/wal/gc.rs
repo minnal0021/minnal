@@ -8,7 +8,7 @@
 //! (activation, each checkpoint, deactivation and drops), not from reading
 //! checkpoint markers on each tick.
 //!
-//! Three properties here are load-bearing; see `minnal_db/CLAUDE.md`:
+//! Three properties here are load-bearing; see `src/db/wal/CLAUDE.md`:
 //! the watermark is scoped to *active* fields, the pin drains by asking the
 //! checkpoint worker rather than by waiting for its timer, and the backstop
 //! produces gaps by design -- which is why the harvest in `record_backstop_gaps`
