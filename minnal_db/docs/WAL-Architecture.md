@@ -168,7 +168,7 @@ whether to flush before retiring the log. See
   checkpoints past it (field indexes replay the WAL after a crash).
   `Database::garbage_collect_wal` deletes segments wholly below the lower of
   the two, oldest first, harvesting the keys of any segment the
-  `max_pinned_wal_segments` backstop forces out (see `minnal_db/CLAUDE.md`).
+  `max_pinned_wal_segments` backstop forces out (see `minnal_db/src/db/wal/CLAUDE.md`).
 - **Vector index WAL**: each namespace's retirement is tracked separately
   (seal records, a per-namespace ceiling); see the module docs of
   `db/wal/vector_index_wal/mod.rs` and `semantic_search/docs/Vector-Index-WAL-Design.md`.

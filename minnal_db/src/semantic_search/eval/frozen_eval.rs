@@ -26,7 +26,8 @@
 //! `drifting`), `MINNAL_BENCH_REPEATS` (latency passes per setting, 3),
 //! `MINNAL_BENCH_ROOT` (`../work/bench`), `MINNAL_BEIR_ROOT` (`../work/beir`),
 //! `MINNAL_BEIR_SPLIT` (`test`), `MINNAL_BENCH_MODEL` (`gemma`),
-//! `MINNAL_EMBED_URL` (only for the dump).
+//! `MINNAL_EMBED_URL` (only for the dump), `MINNAL_BENCH_RUN_DIR` (write each
+//! probe setting's ranking there as a TREC run file, [`run_export`]).
 //!
 //! Partition knobs: `MINNAL_BENCH_PARTITION` (`grow` | `file` with
 //! `MINNAL_BENCH_CENTROIDS`, a static baseline); in `grow` mode the namespace starts from
@@ -82,6 +83,7 @@ mod inline_cost;
 mod posting_matches;
 #[cfg(feature = "doc-store")]
 mod row_map_wait;
+mod run_export;
 #[cfg(feature = "doc-store")]
 mod whole_search;
 
@@ -925,7 +927,8 @@ async fn eval_frozen() {
                 .iter()
                 .map(|r| u64::from_be_bytes(r.document_id[..].try_into().unwrap()) as u32)
                 .collect();
-            (ranked, ms)
+            let scores: Vec<f32> = results.iter().map(|r| r.dot_product).collect();
+            (ranked, scores, ms)
         }
     };
     for qi in 0..frozen.n_queries() {
@@ -935,7 +938,14 @@ async fn eval_frozen() {
     counts.push(DEFAULT_PROBE.max_probes);
     counts.sort_unstable();
     counts.dedup();
-    let sweep = counts.into_iter().filter(|&n| n <= ivf.postings());
+    let mut sweep: Vec<usize> = counts.into_iter().filter(|&n| n <= ivf.postings()).collect();
+    if sweep.is_empty() {
+        // A corpus small enough to have fewer postings than the smallest count
+        // (a smoke test of a few documents) is searched reading every posting.
+        sweep.push(ivf.postings());
+    }
+    // `MINNAL_BENCH_RUN_DIR`: write each setting's ranking as a TREC run file.
+    let run_dir = std::env::var("MINNAL_BENCH_RUN_DIR").ok().map(PathBuf::from);
     let mut settings = Vec::new();
     for n_probes in sweep {
         let mut s = Setting {
@@ -951,13 +961,14 @@ async fn eval_frozen() {
         let probe = s.probe();
         let mut rows: Vec<QueryResultRow> = Vec::with_capacity(frozen.n_queries());
         let mut first: Vec<Vec<u32>> = Vec::new();
+        let mut first_scores: Vec<Vec<f32>> = Vec::new();
         let mut latencies: Vec<f64> = Vec::new();
         let mut repeat_p50 = Vec::new();
         let mut nondeterministic: HashSet<usize> = HashSet::new();
         for rep in 0..repeats.max(1) {
             let mut lat = Vec::with_capacity(frozen.n_queries());
             for qi in 0..frozen.n_queries() {
-                let (ranked, ms) = run_query(probe, qi).await;
+                let (ranked, scores, ms) = run_query(probe, qi).await;
                 lat.push(ms);
                 if rep == 0 {
                     let q = frozen.query(qi);
@@ -981,6 +992,7 @@ async fn eval_frozen() {
                         probes: probed.len() as f64,
                     });
                     first.push(ranked);
+                    first_scores.push(scores);
                 } else if ranked != first[qi] {
                     nondeterministic.insert(qi);
                 }
@@ -1002,6 +1014,9 @@ async fn eval_frozen() {
         s.latency_p99_ms = percentile(&latencies, 0.99);
         s.repeat_p50_ms = repeat_p50;
         s.nondeterministic_queries = nondeterministic.len();
+        if let Some(dir) = &run_dir {
+            run_export::write_run(dir, n_probes, &frozen.manifest.query_ids, doc_ids, &first, &first_scores);
+        }
         s.per_query = rows;
         eprintln!(
             "  {:>16}: nDCG@10 {:.4}  ANN R@10 {:.4}  Pass-1 recall {:.4}  entries {:>6}  probes {:>6.1}  p50 {:.2} ms  p95 {:.2} ms",

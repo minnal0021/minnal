@@ -907,7 +907,7 @@ are as fast as with 1,024.
 
 **The batch must not decide the tasks.** Pass 1 splits its scoring into
 tasks no smaller than the task floor, so that it wakes no more of the pool
-than the work needs (`semantic_search/CLAUDE.md` → *Keep the task floors*).
+than the work needs (`semantic_search/service/CLAUDE.md` → *Keep the task floors*).
 Letting rayon split a list of 128-entry batches with that floor as its
 minimum does not give the same tasks as a list of 1,024-entry batches:
 rayon halves the list while each half stays at or above the minimum, so the

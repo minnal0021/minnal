@@ -119,7 +119,7 @@ impl Database {
     /// `WalPersistObserver::begin_write` must be called while the WAL metadata
     /// write lock is still held, and a hand-rolled second copy that got the
     /// ordering wrong lost one acknowledged write in 34,538 (see the *WAL
-    /// ownership* section of `minnal_db/CLAUDE.md`).
+    /// ownership* section of `src/db/wal/CLAUDE.md`).
     ///
     /// `op_name` labels the operation in log and fail-log output; see
     /// [`Self::MERGE_OP_NAME`] for which entries carry it into the WAL.

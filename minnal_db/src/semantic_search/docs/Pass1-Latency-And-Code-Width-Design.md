@@ -156,7 +156,7 @@ Expected: sort + fold 4.3 → about 1 ms at 1,024 probes.
 Every search spawns one OS thread per overlapping L1 bucket and one per
 value-log bucket (`std::thread::scope`). Replace them with a small fixed pool
 for scan I/O. It must not be rayon's global pool, which the scoring gate
-protects (see `CLAUDE.md` → *Concurrency: the scoring gate*). This saves tens
+protects (see `service/CLAUDE.md` → *Concurrency: the scoring gate*). This saves tens
 of microseconds per search, so it is last and kept only if it measures.
 
 ### A6. Pass 2 (measured; nothing to change in its I/O)
