@@ -7,8 +7,8 @@ Provides per-field bitmap indexes over document key-spaces and a predicate query
 | File | Role |
 |---|---|
 | `mod.rs` | Public re-exports |
-| `typed_index.rs` | `FieldIndex<V>` — per-field bitmap index (`BTreeMap<V, slot>` + blob-backed bitmaps + an in-memory **overlay** of bitmaps changed since the last spill) |
-| `dyn_index.rs` | `DynFieldIndex` (type-erased field index) |
+| `typed_index.rs` | `FieldIndex<V>` — per-field bitmap index (`BTreeMap<V, slot>` + blob-backed bitmaps + an in-memory **overlay** of bitmaps changed since the last spill); `typed_index/spill.rs` writes the overlay out |
+| `dyn_index.rs` | `DynFieldIndex` (type-erased field index): its types and accessors; `dyn_index/changes.rs` changes rows, `dyn_index/persist.rs` opens, reconciles and spills |
 | `value.rs` | `IndexValue` (a scalar, or `List`), `IndexValueType`, `IndexFieldType` (a value type, or a list of one) |
 | `predicate.rs` | `Predicate` — a single field predicate (eq, ne, lt, le, gt, ge, between, in) |
 | `query/lexer.rs` | Tokeniser for the query string DSL |

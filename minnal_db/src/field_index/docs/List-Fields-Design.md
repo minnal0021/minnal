@@ -283,7 +283,7 @@ database.
 |---|---|
 | Value types, `IndexValue::List`, a field's type (`IndexFieldType`) | `field_index/value.rs` |
 | Reserved entries | `field_index/typed_index.rs` |
-| Applying a change that involves lists | `field_index/dyn_index.rs` |
+| Applying a change that involves lists | `field_index/dyn_index/changes.rs` |
 | `CONTAINS`, `IS MISSING`, and what `NOT` considers | `field_index/query/` |
 | The queued changes | `kv_store/index_queue.rs`, `kv_store/writes.rs` |
 | The `list` flag in the schema, and the check of each document | `doc_store/schema/mod.rs` |
