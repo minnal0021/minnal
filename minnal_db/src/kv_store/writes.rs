@@ -209,16 +209,11 @@ impl KVStore {
                     QueuedChange::Update { old: old_val, new: new_val }
                 }
                 // Fresh insert: the row is in no bucket yet, so skip the scan.
-                (false, _) => match new_val {
-                    Some(v) => QueuedChange::Insert(v),
-                    None => continue,
-                },
+                // One without the field is recorded too, as absent.
+                (false, _) => QueuedChange::Insert(new_val),
                 // Replace but prior bytes unreadable: scan to clear the old bucket,
-                // then insert the new value, preserving one-value-per-row.
-                (true, None) => match new_val {
-                    Some(v) => QueuedChange::Set(v),
-                    None => QueuedChange::RemoveAll,
-                },
+                // then insert the new value, so no old value lingers.
+                (true, None) => QueuedChange::Set(new_val),
             };
             follow_up.queue(entry, key, row_id, change, None, seq);
         }
@@ -309,13 +304,10 @@ impl KVStore {
                 }
                 // Same per-field ops as `update_indices_on_put`'s
                 // replace-without-prior-bytes branch: `Set` clears the row's
-                // existing buckets (one value per row) and inserts the new one.
+                // existing buckets and inserts the new value.
                 (Some(value), row_id) => {
                     let row_id = row_id.expect("allocated above for a present key");
-                    let change = match (entry.extractor)(value) {
-                        Some(v) => QueuedChange::Set(v),
-                        None => QueuedChange::RemoveAll,
-                    };
+                    let change = QueuedChange::Set((entry.extractor)(value));
                     follow_up.queue(entry, key, row_id, change, Some(Arc::clone(&rejection)), 0);
                     FieldReindexOutcome::Reindexed
                 }
@@ -526,10 +518,9 @@ impl KVStore {
         };
         for entry in ns_index.iter() {
             let change = match old_value.map(|ov| (entry.extractor)(ov)) {
-                // Targeted: the row is under the old value's bucket.
-                Some(Some(v)) => QueuedChange::Remove(v),
-                // Field absent in the old doc → row was never indexed for it.
-                Some(None) => continue,
+                // Targeted: the row is under the old value's bucket, or the
+                // absent entry if the old document lacked the field.
+                Some(old) => QueuedChange::Remove(old),
                 // Prior bytes unavailable → scan to be safe.
                 None => QueuedChange::RemoveAll,
             };

@@ -267,6 +267,7 @@ async fn a_waiting_drop_holds_up_only_its_own_store() {
     let add = |name: &str| SchemaAmendment::AddAttribute {
         name: name.to_owned(),
         attr_type: AttributeType::Str,
+        list: false,
         description: None,
     };
     let loaded = partition(&store, "g").await;

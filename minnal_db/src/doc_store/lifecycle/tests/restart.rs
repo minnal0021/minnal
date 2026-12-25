@@ -13,13 +13,7 @@ async fn test_schema_survives_restart() {
     {
         let store = open_fresh(db_dir.path()).await;
         store
-            .create(make_schema(
-                "users",
-                vec![IndexSpec {
-                    field: "active".to_owned(),
-                    index_type: IndexType::Bool,
-                }],
-            ))
+            .create(make_schema("users", vec![IndexSpec::new("active", IndexType::Bool)]))
             .await
             .unwrap();
         store.put("users", DocId::U64(1), serde_json::json!({"active": true})).await.unwrap();
@@ -129,13 +123,7 @@ async fn test_predicate_query_after_delete_survives_restart() {
     {
         let store = open_fresh(db_dir.path()).await;
         store
-            .create(make_schema(
-                "users",
-                vec![IndexSpec {
-                    field: "active".to_owned(),
-                    index_type: IndexType::Bool,
-                }],
-            ))
+            .create(make_schema("users", vec![IndexSpec::new("active", IndexType::Bool)]))
             .await
             .unwrap();
 
@@ -233,13 +221,7 @@ async fn row_id_fn_installed_before_index_activation_replay() {
     {
         let store = open_fresh(db_dir.path()).await;
         store
-            .create(make_schema(
-                "users",
-                vec![IndexSpec {
-                    field: "active".to_owned(),
-                    index_type: IndexType::Bool,
-                }],
-            ))
+            .create(make_schema("users", vec![IndexSpec::new("active", IndexType::Bool)]))
             .await
             .unwrap();
 
@@ -297,13 +279,7 @@ async fn uuid_keyed_store_packs_its_index_rows_densely() {
     let mut active_ids = Vec::new();
     {
         let store = open_fresh(db_dir.path()).await;
-        let mut schema = make_schema(
-            "events",
-            vec![IndexSpec {
-                field: "active".to_owned(),
-                index_type: IndexType::Bool,
-            }],
-        );
+        let mut schema = make_schema("events", vec![IndexSpec::new("active", IndexType::Bool)]);
         schema.key_type = KeyType::Uuid;
         store.create(schema).await.unwrap();
         for i in 0..2_000u128 {

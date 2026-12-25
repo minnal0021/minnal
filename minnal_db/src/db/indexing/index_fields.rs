@@ -2,7 +2,7 @@
 
 use crate::db::database::Database;
 use crate::db::error::{KVError, Result};
-use crate::field_index::{DynFieldIndex, IndexValueType};
+use crate::field_index::{DynFieldIndex, IndexFieldType};
 use crate::field_index::{FieldId, FieldMeta, FieldReindexOutcome};
 use crate::kv_store::KVStore;
 use crate::kv_store::index_set::{ExtractorFn, IndexEntry};
@@ -18,11 +18,23 @@ impl Database {
     /// `{db_path}/field-index/{namespace_id}/{field_id}/` on disk.
     /// The field name must be unique within the namespace.
     ///
-    /// The `value_type` is stored in the schema and validated when
+    /// `field_type` is a value type, or [`IndexFieldType::list_of`] one for a list
+    /// field. It is stored in the schema and validated when
     /// `activate_field_index` is called, so type mismatches are caught at
     /// activation time rather than at query time.
-    pub fn register_index_field(&self, namespace_id: NamespaceId, field_name: &str, value_type: IndexValueType) -> Result<FieldId> {
-        let field_id = self.update_registry(|r| r.register_schema_field(namespace_id, field_name, value_type))?;
+    pub fn register_index_field(&self, namespace_id: NamespaceId, field_name: &str, field_type: impl Into<IndexFieldType>) -> Result<FieldId> {
+        let field_type = field_type.into();
+        // A dropped field may come back with another type, so nothing of its old
+        // files may be left, even if the drop failed to delete them.
+        let dropped = self
+            .registry
+            .read()
+            .schema(namespace_id)
+            .and_then(|s| s.get_field_by_name(field_name).filter(|f| f.dropped).map(|f| f.field_id));
+        if let Some(field_id) = dropped {
+            self.index_manager.remove_field_path(namespace_id, field_id)?;
+        }
+        let field_id = self.update_registry(|r| r.register_schema_field(namespace_id, field_name, field_type))?;
         self.index_manager.ensure_field_path(namespace_id, field_id)?;
         Ok(field_id)
     }
@@ -150,16 +162,16 @@ impl Database {
     /// # Arguments
     /// * `namespace_id` – the namespace the field belongs to
     /// * `field_id`     – the [`FieldId`] returned by `register_index_field`
-    /// * `value_type`   – runtime type for the index entries
+    /// * `field_type`   – the type the field was registered with
     /// * `extractor`    – closure that extracts a typed value from raw document bytes
     pub fn activate_field_index(
         &self,
         namespace_id: NamespaceId,
         field_id: FieldId,
-        value_type: IndexValueType,
+        field_type: impl Into<IndexFieldType>,
         extractor: ExtractorFn,
     ) -> Result<()> {
-        self.activate_field_index_inner(namespace_id, field_id, value_type, extractor, true)
+        self.activate_field_index_inner(namespace_id, field_id, field_type.into(), extractor, true)
     }
 
     /// [`activate_field_index`](Self::activate_field_index) for a new index that
@@ -176,17 +188,17 @@ impl Database {
         &self,
         namespace_id: NamespaceId,
         field_id: FieldId,
-        value_type: IndexValueType,
+        field_type: impl Into<IndexFieldType>,
         extractor: ExtractorFn,
     ) -> Result<()> {
-        self.activate_field_index_inner(namespace_id, field_id, value_type, extractor, false)
+        self.activate_field_index_inner(namespace_id, field_id, field_type.into(), extractor, false)
     }
 
     fn activate_field_index_inner(
         &self,
         namespace_id: NamespaceId,
         field_id: FieldId,
-        value_type: IndexValueType,
+        field_type: IndexFieldType,
         extractor: ExtractorFn,
         replay_wal: bool,
     ) -> Result<()> {
@@ -199,10 +211,10 @@ impl Database {
             let meta = schema
                 .get_field(field_id)
                 .ok_or_else(|| KVError::Serialization(format!("Field id {} is not registered in namespace {}", field_id, namespace_id)))?;
-            if meta.field_type != value_type {
+            if meta.field_type != field_type {
                 return Err(KVError::Serialization(format!(
-                    "Type mismatch for field '{}' (id {}): registered as {:?}, activation supplies {:?}",
-                    meta.field_name, field_id, meta.field_type, value_type
+                    "Type mismatch for field '{}' (id {}): registered as {}, activation supplies {}",
+                    meta.field_name, field_id, meta.field_type, field_type
                 )));
             }
             // A dropped field's directory is gone (or is about to be), so
@@ -234,7 +246,7 @@ impl Database {
 
         // Open (or create) the file-backed mmap index in the field directory.
         let field_path = self.index_manager.field_path(namespace_id, field_id);
-        let mut dyn_index = DynFieldIndex::open(value_type, &field_path).map_err(KVError::Io)?;
+        let mut dyn_index = DynFieldIndex::open(field_type, &field_path).map_err(KVError::Io)?;
         dyn_index.set_overlay_budget(self.index_overlay_budget.clone());
         if dyn_index.damaged_at_open() > 0 {
             error!(
@@ -288,7 +300,7 @@ impl Database {
                     // however it came about.
                     if let Some(gap) = crate::db::indexing::manager::detect_replay_gap(
                         checkpoint_state,
-                        dyn_index.distinct_count() == 0,
+                        dyn_index.is_empty(),
                         wal_tail,
                         self.wal.missing_segments(checkpoint_offset, wal_tail),
                     ) {
@@ -338,7 +350,7 @@ impl Database {
                     // Legitimate RowMap-based namespaces don't trip this: their
                     // RowMap is non-empty once any write has occurred.
                     if !affected_keys.is_empty() {
-                        let scheme_mismatch = store.rowmap_active() && store.rowmap_is_empty() && dyn_index.distinct_count() > 0;
+                        let scheme_mismatch = store.rowmap_active() && store.rowmap_is_empty() && !dyn_index.is_empty();
                         debug_assert!(
                             !scheme_mismatch,
                             "activate_field_index ns={namespace_id} field={field_id}: replaying a non-empty field index \
@@ -387,10 +399,10 @@ impl Database {
                     // Group the replay by VALUE before writing anything. Replay
                     // knows its complete key set up front, so it resolves every
                     // row first and then changes each value's bitmap once
-                    // (`insert_many`), and clears all affected rows in one pass.
+                    // (`insert_rows`), and clears all affected rows in one pass.
                     // The write buffer would coalesce per-key writes anyway; the
                     // grouping still saves a bitmap lookup per key.
-                    let mut rows_by_value: HashMap<crate::field_index::IndexValue, Vec<u128>> = HashMap::new();
+                    let mut rows_by_value: HashMap<Option<crate::field_index::IndexValue>, Vec<u128>> = HashMap::new();
                     let mut rows_to_clear: Vec<u128> = Vec::new();
 
                     for key in &affected_keys {
@@ -400,9 +412,7 @@ impl Database {
                             Some(ref bytes) => {
                                 let row_id = store.resolve_row_id_alloc(key);
                                 rows_to_clear.push(row_id);
-                                if let Some(v) = extractor(bytes) {
-                                    rows_by_value.entry(v).or_default().push(row_id);
-                                }
+                                rows_by_value.entry(extractor(bytes)).or_default().push(row_id);
                             }
                             // Deleted key: clear any existing entry without
                             // allocating a (dead) ID for a key that no longer exists.
@@ -414,9 +424,9 @@ impl Database {
                         }
                     }
 
-                    // Clear every affected row first, so the scalar
-                    // one-value-per-row invariant holds no matter which bucket
-                    // each row used to live in. This must precede the inserts:
+                    // Clear every affected row first, so a row ends up only
+                    // under its current value, whichever buckets it used to
+                    // live in. This must precede the inserts:
                     // clearing afterwards would undo them.
                     //
                     // Batched: one probe of every bucket for the whole row set,
@@ -431,7 +441,7 @@ impl Database {
                                 compactions += 1;
                             }
                         }
-                        if let Err(e) = dyn_index.insert_many(&value, &row_ids) {
+                        if let Err(e) = dyn_index.insert_rows(value.as_ref(), &row_ids) {
                             warn!(
                                 "[activate_field_index] index update rejected \
                                  ns={} field={}: {}",

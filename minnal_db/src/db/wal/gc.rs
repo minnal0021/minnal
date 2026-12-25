@@ -143,7 +143,7 @@ impl Database {
                 None => {
                     let store = stores.get(&ns_id)?;
                     let ns_index = store.namespace_index.read();
-                    let populated = ns_index.get(field_id).is_some_and(|e| e.index.read().distinct_count() > 0);
+                    let populated = ns_index.get(field_id).is_some_and(|e| !e.index.read().is_empty());
                     populated.then_some((ns_id, field_id, 0))
                 }
             })
@@ -726,8 +726,9 @@ mod tests {
         db.flush_all_namespaces()?;
 
         // ...then a brand-new index: registered and activated, never checkpointed,
-        // and empty (the extractor matches none of the values above).
-        activate_status_index(&db, ns);
+        // and empty, as a build's index is until the build fills it.
+        let field_id = db.register_index_field(ns, "status", crate::field_index::IndexValueType::Str)?;
+        db.activate_field_index_for_build(ns, field_id, crate::field_index::IndexValueType::Str, std::sync::Arc::new(|_| None))?;
         assert_eq!(
             db.index_replay_watermark_segment(),
             None,

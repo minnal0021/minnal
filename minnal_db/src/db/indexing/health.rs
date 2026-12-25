@@ -118,10 +118,10 @@ impl Database {
                 {
                     let ns_index = store.namespace_index.read();
                     let entry = ns_index.get(field_id).ok_or_else(deactivated)?;
-                    entry
-                        .index
-                        .read()
-                        .for_each_bitmap(|bm| orphan_rows.extend(bm.iter().filter(|row| !live_rows.contains(row))));
+                    let index = entry.index.read();
+                    let mut note = |bm: &crate::field_index::RoaringBitmap| orphan_rows.extend(bm.iter().filter(|row| !live_rows.contains(row)));
+                    index.for_each_bitmap(&mut note);
+                    note(&index.absent_rows());
                 }
                 orphan_rows.sort_unstable();
                 orphan_rows.dedup();

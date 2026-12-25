@@ -29,7 +29,7 @@ use crate::db::workers::lsm_compaction::{LsmCompactionTarget, LsmCompactionWorke
 use crate::db::workers::ttl::{TtlTarget, TtlWorker};
 use crate::db::workers::value_log_gc::{GCWorker, ValueLogGcTarget};
 use crate::db::workers::wal_gc::WalGcWorker;
-use crate::field_index::IndexValueType;
+use crate::field_index::IndexFieldType;
 use crate::field_index::{FieldId, FieldReindexOutcome, FieldRepairOutcome, QueryOutcome};
 use crate::kv_store::index_set::ExtractorFn;
 use crate::kv_store::{KVStore, ScanPage};

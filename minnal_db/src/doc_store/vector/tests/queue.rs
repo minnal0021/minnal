@@ -125,6 +125,7 @@ async fn test_semantic_create_rejected_without_feature() {
         attributes: vec![crate::doc_store::schema::AttributeDef {
             name: "title".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         }],
         indices: vec![],

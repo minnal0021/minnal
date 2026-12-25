@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::error::{KVError, Result};
-use crate::field_index::{FieldId, FieldMeta, IndexValueType};
+use crate::field_index::{FieldId, FieldMeta, IndexFieldType};
 
 /// The schema of one namespace: its registered field indexes, by name.
 #[derive(Debug, Clone, Default)]
@@ -29,25 +29,26 @@ impl NamespaceSchema {
     /// Register an indexed field. A new field takes its id from `new_id`.
     ///
     /// **Idempotent**: a live field with the same name and type keeps its id
-    /// and changes nothing. A name registered with a *different* type is an
-    /// error.
+    /// and changes nothing. A live field registered with a *different* type is
+    /// an error.
     ///
-    /// Re-registering a **dropped** field clears its `dropped` flag and reuses
-    /// its [`FieldId`]: the doc store keys a field's job records by its id, so
+    /// Re-registering a **dropped** field clears its `dropped` flag, takes the
+    /// type given (its old index is gone) and reuses its [`FieldId`]: the doc store keys a field's job records by its id, so
     /// a re-added field carries on from its own records. The caller rebuilds
     /// the index; the flag only records that the field is live again.
-    pub(crate) fn register_field(&mut self, field_name: &str, field_type: IndexValueType, new_id: impl FnOnce() -> FieldId) -> Result<Registered> {
+    pub(crate) fn register_field(&mut self, field_name: &str, field_type: IndexFieldType, new_id: impl FnOnce() -> FieldId) -> Result<Registered> {
         if let Some(existing) = self.fields.get_mut(field_name) {
-            if existing.field_type != field_type {
-                return Err(KVError::Serialization(format!(
-                    "Field '{}' is already registered as {:?}, cannot re-register as {:?}",
-                    field_name, existing.field_type, field_type
-                )));
-            }
             if !existing.dropped {
+                if existing.field_type != field_type {
+                    return Err(KVError::Serialization(format!(
+                        "Field '{}' is already registered as {}, cannot re-register as {}",
+                        field_name, existing.field_type, field_type
+                    )));
+                }
                 return Ok(Registered::Unchanged(existing.field_id));
             }
             existing.dropped = false;
+            existing.field_type = field_type;
             return Ok(Registered::Changed(existing.clone()));
         }
         let meta = FieldMeta {

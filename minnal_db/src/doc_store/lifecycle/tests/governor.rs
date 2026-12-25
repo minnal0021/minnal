@@ -182,10 +182,7 @@ async fn nothing_is_written_while_the_governor_is_not_running() {
     assert!(!store.schemas.contains("new"));
     assert!(matches!(store.remove("kept").await, Err(DocStoreError::GovernorUnavailable)));
     assert!(matches!(store.begin_remove("kept"), Err(DocStoreError::GovernorUnavailable)));
-    let spec = IndexSpec {
-        field: "status".to_owned(),
-        index_type: IndexType::Str,
-    };
+    let spec = IndexSpec::new("status", IndexType::Str);
     assert!(matches!(store.add_index("kept", spec).await, Err(DocStoreError::GovernorUnavailable)));
     assert_eq!(store.schemas.state("kept"), Some(NamespaceState::Created));
     store.put("kept", DocId::U64(1), serde_json::json!({})).await.unwrap();
@@ -201,10 +198,7 @@ async fn a_drop_the_moment_a_build_ends_finishes() {
     for round in 0..20 {
         let name = format!("docs{round}");
         store.create(make_schema(&name, vec![])).await.unwrap();
-        let spec = IndexSpec {
-            field: "status".to_owned(),
-            index_type: IndexType::Str,
-        };
+        let spec = IndexSpec::new("status", IndexType::Str);
         store.begin_add_index(&name, spec).unwrap();
         wait_for(&store, &name, Some(NamespaceState::Created)).await;
         store.remove(&name).await.unwrap_or_else(|e| panic!("round {round}: {e}"));

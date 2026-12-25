@@ -297,9 +297,10 @@ Indices enable fast predicate queries (no full collection scan). Each index:
 
 - Covers a single top-level JSON field
 - Has a value type: `str`, `int`, or `bool`
+- Holds one value of that type, or with `"list": true` an array of them (a *list field*)
 - Is built as a [RoaringBitmap](https://roaringbitmap.org/) field index under the hood
 
-**Limits:** up to **5 indices** per namespace.
+**Limits:** up to **10 indices** per namespace, and up to **64 values** in a document's array for an indexed list field.
 
 Adding an index to a store that already has documents triggers a **background rebuild**. The API returns `202 Accepted` immediately; the job activates the index moments later, after which new writes are indexed as they happen, and it back-fills the documents already stored. Use the [progress endpoint](#get-adminindicesprogress) to monitor the rebuild.
 
@@ -468,7 +469,7 @@ for a document store (body fields below) or `"kv"` for a KV store (see
 | `store_type` | `"doc"`          | yes      | Selects a document store             |
 | `namespace`  | string           | yes      | Unique name (`[a-zA-Z0-9_-]+`, at most 128 bytes) |
 | `key_type`   | `uuid`/`u64`/`u128`/`str` | yes | Primary key type                |
-| `indices`    | array            | yes      | Zero to 5 index specs (may be empty) |
+| `indices`    | array            | yes      | Zero to 10 index specs (may be empty) |
 | `attributes` | array            | no       | Non-indexed field declarations       |
 | `semantic_search_enabled` | bool | no      | Embed documents for semantic search (default `false`) |
 | `embedding_fields` | array of strings | with semantic search | The `str` fields whose text is embedded |
@@ -480,13 +481,27 @@ for a document store (body fields below) or `"kv"` for a KV store (see
 {"field": "status", "index_type": "str"}
 ```
 
-`index_type` must be `str`, `int`, or `bool`.
+`index_type` must be `str`, `int`, or `bool`. Two more keys are optional:
+
+- `"list": true` makes it a list field: a document's value must be an array of
+  `index_type` values, at most 64 of them. Query it with
+  [`CONTAINS`](#predicate-syntax). An array with a value of another type, or too
+  many values, is rejected with `400`.
+- `"description"` says what the field means. It is stored and returned with the
+  schema.
+
+```json
+{"field": "skills", "index_type": "str", "list": true, "description": "Skills the person has"}
+```
 
 **Attribute definition:**
 
 ```json
 {"name": "email", "attr_type": "str", "description": "user email address"}
 ```
+
+An attribute takes `"list": true` as well, for a field that holds an array of
+`attr_type` values.
 
 **Example:**
 
@@ -723,7 +738,7 @@ without semantic search returns `422`. Read the current values with
 | `enable_vector_index`     | `fields` (non-empty); optional `vector_index` |
 | `update_vector_search`    | `search` and/or `maintenance` |
 
-`add_attribute`, `update_attribute` and `add_embedding_attribute` accept an optional `"description"` string.
+`add_attribute`, `update_attribute` and `add_embedding_attribute` accept an optional `"description"` string, and the first two an optional `"list"` flag (default `false`; an update sets it to what the request says).
 
 ---
 
@@ -754,7 +769,7 @@ curl -X POST http://localhost:8080/stores/users/indices \
 # → 202 Accepted  {"namespace":"users","job":"field_build:country","state":"index_maintenance"}
 ```
 
-Returns `409 Conflict` if the field is already indexed, or while another job on the field or a `reindex-all` runs. Returns `400 Bad Request` (`TooManyIndices`) if the namespace is already at the **5-index limit** — the cap is enforced here, not just at create/import time. Monitor progress via `GET /admin/indices/{ns}/progress`.
+Returns `409 Conflict` if the field is already indexed, or while another job on the field or a `reindex-all` runs. Returns `400 Bad Request` (`TooManyIndices`) if the namespace is already at the **10-index limit** — the cap is enforced here, not just at create/import time. Monitor progress via `GET /admin/indices/{ns}/progress`.
 
 ---
 
@@ -2817,8 +2832,21 @@ Predicates reference indexed field names. An index field name is an identifier �
 | `OR`       | `status = "active" OR status = "trial"` | —          |
 | `IN`       | `status IN ("active", "trial")`  | str, int, bool     |
 | `NOT`      | `NOT status = "deleted"`         | —                  |
+| `IS MISSING` | `status IS MISSING`            | any indexed field  |
+| `CONTAINS` | `skills CONTAINS "rust"`         | list fields        |
+| `CONTAINS ANY` | `skills CONTAINS ANY ("rust", "go")` | list fields |
+| `CONTAINS ALL` | `skills CONTAINS ALL ("rust", "go")` | list fields |
 
 String values must be quoted with `"`. Boolean values are `true` or `false` (unquoted).
+
+A list field takes only the `CONTAINS` operators and `IS MISSING`; `=`, `!=`, `IN`
+and the comparisons on one return `400`, as does `CONTAINS` on a single-value field.
+
+`IS MISSING` matches the documents in which the field is absent or `null`. An empty
+array is not missing: it says there are no values. `NOT` considers only documents
+that have a value for the field, so `NOT skills CONTAINS "rust"` finds documents
+with an empty `skills` but not those without one. Add `OR skills IS MISSING` to
+include them.
 
 **Examples:**
 
@@ -2834,6 +2862,9 @@ country = "US" OR country = "CA"
 
 # Negation
 NOT status = "deleted"
+
+# Knows Rust, and does not say where they live
+skills CONTAINS "rust" AND country IS MISSING
 ```
 
 ---

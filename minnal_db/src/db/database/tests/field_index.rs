@@ -188,8 +188,12 @@ fn test_schema_survives_restart_and_index_activates_without_re_register() {
         // Confirm schema is present without re-registering
         let fields = db.list_index_fields(DEFAULT_NAMESPACE_ID);
         assert_eq!(fields.len(), 2);
-        assert!(fields.iter().any(|f| f.field_name == "status" && f.field_type == IndexValueType::Str));
-        assert!(fields.iter().any(|f| f.field_name == "age" && f.field_type == IndexValueType::Int));
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.field_name == "status" && f.field_type == IndexValueType::Str.into())
+        );
+        assert!(fields.iter().any(|f| f.field_name == "age" && f.field_type == IndexValueType::Int.into()));
 
         // Activate indices with extractors (closures can't be persisted — caller always supplies these)
         let status_extractor: ExtractorFn = Arc::new(|bytes: &[u8]| {

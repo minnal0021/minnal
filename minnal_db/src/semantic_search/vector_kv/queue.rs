@@ -1,6 +1,6 @@
 //! Async vector-index queue: the embed markers and their conditional updates.
 
-use super::{delete_vector, upsert_vectors};
+use super::{decode_sparse_meta, delete_vector, sparse_vectors_meta_ns, text_hash, upsert_vectors};
 use crate::AsyncDb;
 use crate::semantic_search::{PostingDelta, VectorIndex};
 
@@ -180,6 +180,40 @@ pub async fn enqueue_embed(db: &AsyncDb, namespace: &str, doc_id_bytes: &[u8], t
         )
         .await?;
     Ok(())
+}
+
+/// [`enqueue_embed`] for a document write, unless the document's vectors were
+/// already made from this very text: a write that changes other fields only (a
+/// field filled in over a whole store, say) then costs no embedding. Returns
+/// whether it queued.
+///
+/// The caller must have marked the document as being written
+/// (`doc_store::InFlightWrites`), so that the worker acts on no entry of it, a
+/// racing write's included, until this write's document is stored.
+///
+/// The check is two key lookups on the write path, where it cannot be left to the
+/// worker: the text's hash is stored *before* the vectors it vouches for
+/// ([`upsert_vectors`]), so the hash alone also matches vectors a crash cut
+/// short. What proves them complete is that nothing is queued, since an entry
+/// goes only once its vectors are durable ([`make_vector_writes_durable`]), and
+/// once this write has queued one that proof is gone. The queue is read
+/// **first**: an entry completed between the two reads leaves its own hash to be
+/// seen by the second.
+///
+/// An entry an admin deleted by hand proves nothing, so a document whose embed
+/// failed half-way and was then deleted from the queue needs a vector reindex,
+/// which always embeds.
+pub async fn enqueue_embed_if_changed(db: &AsyncDb, namespace: &str, doc_id_bytes: &[u8], text: &str) -> Result<bool, crate::KVError> {
+    let queue_ns = db.namespace(PENDING_VEC_INDEX_NS.to_string()).await?;
+    if queue_ns.get(queue_key(namespace, doc_id_bytes)).await?.is_none()
+        && let Some(meta_ns) = db.existing_namespace(sparse_vectors_meta_ns(namespace)).await?
+        && let Some(meta) = meta_ns.get(doc_id_bytes.to_vec()).await?
+        && decode_sparse_meta(&meta).is_some_and(|m| m.text_hash == text_hash(text))
+    {
+        return Ok(false);
+    }
+    enqueue_embed(db, namespace, doc_id_bytes, text).await?;
+    Ok(true)
 }
 
 /// Update an existing queue entry's retry count and last error (durable single-op write).

@@ -7,12 +7,16 @@
 //! expr      = and ( "OR" and )*
 //! and       = term ( "AND" term )*
 //! term      = "NOT" term | "(" expr ")" | predicate
-//! predicate = FIELD OP VALUE
+//! predicate = FIELD OP VALUE | FIELD "IS" "MISSING"
 //! OP        = "=" | "!=" | "<" | "<=" | ">" | ">=" | "IN"
+//!           | "CONTAINS" | "CONTAINS" "ANY" | "CONTAINS" "ALL"
 //! VALUE     = string | integer | bool | "(" value_list ")"
 //! ```
 //!
 //! Keywords (`AND`, `OR`, `NOT`, `IN`, `TRUE`, `FALSE`) are case-insensitive.
+//! `CONTAINS`, `ANY`, `ALL`, `IS` and `MISSING` are too, and are read as operators
+//! only where one can stand, so fields may have these names. The `CONTAINS`
+//! operators are for list fields and the others for single-value ones.
 //! String literals may be single- or double-quoted.
 //!
 //! # Quick start
@@ -33,6 +37,8 @@
 mod error;
 mod eval;
 mod lexer;
+#[cfg(test)]
+mod list_tests;
 mod parser;
 
 pub use error::QueryError;

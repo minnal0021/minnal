@@ -61,8 +61,11 @@ pub(crate) enum BlobLayout {
 // ── Layout constants ──────────────────────────────────────────────────────────
 
 const MAGIC: u64 = 0x4D494E4E414C4253; // "MINNALBS"
-/// On-disk format version. 2: bitmap stores use the directory layout.
-const VERSION: u32 = 2;
+/// On-disk format version. 2: bitmap stores use the directory layout. 3: a
+/// field's bitmap store also holds its reserved entries (`typed_index::Reserved`);
+/// the bytes are laid out as in 2, but a file without them cannot say which
+/// documents lack the field.
+const VERSION: u32 = 3;
 const HEADER_SIZE: usize = 64;
 const SLOT_SIZE: usize = 48;
 const INITIAL_CAPACITY: usize = 16;

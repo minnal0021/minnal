@@ -423,10 +423,7 @@ async fn a_filtered_search_returns_exactly_the_matching_documents() {
         if str_keys {
             schema.key_type = KeyType::Str;
         }
-        schema.indices = vec![IndexSpec {
-            field: "tag".to_owned(),
-            index_type: IndexType::Str,
-        }];
+        schema.indices = vec![IndexSpec::new("tag", IndexType::Str)];
         store.create(schema).await.unwrap();
         let key = |i: u64| -> (DocId, Vec<u8>) {
             if str_keys {
@@ -483,10 +480,7 @@ async fn a_selective_predicate_finds_every_match_whatever_postings_are_read() {
     let db_dir = TempDir::new().unwrap();
     let store = open_with(db_dir.path(), |b| b.semantic_search(context(&url))).await;
     let mut schema = semantic_schema("g", Some(spec(r#"{"embedding_dim":8,"maintenance":{"target_posting_size":16}}"#)));
-    schema.indices = vec![IndexSpec {
-        field: "tag".to_owned(),
-        index_type: IndexType::Str,
-    }];
+    schema.indices = vec![IndexSpec::new("tag", IndexType::Str)];
     store.create(schema).await.unwrap();
     for i in 0..40u64 {
         let tag = if i % 8 == 0 { "a" } else { "b" };

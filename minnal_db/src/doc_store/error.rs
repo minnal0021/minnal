@@ -82,6 +82,9 @@ pub enum SchemaError {
         actual: &'static str,
     },
 
+    #[error("field '{field}': a list of {len} values, and the maximum is {max}")]
+    ListTooLong { field: String, len: usize, max: usize },
+
     #[error("KV key type mismatch: expected {expected}")]
     KvKeyTypeMismatch { expected: &'static str },
 

@@ -14,23 +14,12 @@ async fn test_add_index_enforces_max_indices() {
 
     // Start at the cap with MAX_INDICES indices.
     let indices = (0..crate::doc_store::schema::MAX_INDICES)
-        .map(|i| IndexSpec {
-            field: format!("f{i}"),
-            index_type: IndexType::Int,
-        })
+        .map(|i| IndexSpec::new(format!("f{i}"), IndexType::Int))
         .collect();
     store.create(make_schema("ns", indices)).await.unwrap();
 
     // One more must be rejected (not silently accepted past the cap).
-    let result = store
-        .add_index(
-            "ns",
-            IndexSpec {
-                field: "one_too_many".to_owned(),
-                index_type: IndexType::Int,
-            },
-        )
-        .await;
+    let result = store.add_index("ns", IndexSpec::new("one_too_many", IndexType::Int)).await;
     match result {
         Err(DocStoreError::Schema(crate::doc_store::error::SchemaError::TooManyIndices { max, .. })) => {
             assert_eq!(max, crate::doc_store::schema::MAX_INDICES);
@@ -50,13 +39,7 @@ async fn test_drop_index_demotes_to_attribute() {
     let db_dir = TempDir::new().unwrap();
     let store = open_fresh(db_dir.path()).await;
     store
-        .create(make_schema(
-            "ns",
-            vec![IndexSpec {
-                field: "status".to_owned(),
-                index_type: IndexType::Str,
-            }],
-        ))
+        .create(make_schema("ns", vec![IndexSpec::new("status", IndexType::Str)]))
         .await
         .unwrap();
 
@@ -79,13 +62,7 @@ async fn test_drop_index_deactivates_in_memory_index() {
     let db_dir = TempDir::new().unwrap();
     let store = open_fresh(db_dir.path()).await;
     store
-        .create(make_schema(
-            "ns",
-            vec![IndexSpec {
-                field: "status".to_owned(),
-                index_type: IndexType::Str,
-            }],
-        ))
+        .create(make_schema("ns", vec![IndexSpec::new("status", IndexType::Str)]))
         .await
         .unwrap();
 
@@ -116,15 +93,7 @@ async fn test_add_index_rejects_a_field_name_no_query_can_reference() {
     store.create(make_schema("ns", vec![])).await.unwrap();
 
     for bad in ["address.city", "created-at", "in"] {
-        let result = store
-            .add_index(
-                "ns",
-                IndexSpec {
-                    field: bad.to_owned(),
-                    index_type: IndexType::Str,
-                },
-            )
-            .await;
+        let result = store.add_index("ns", IndexSpec::new(bad.to_owned(), IndexType::Str)).await;
         assert!(
             matches!(result, Err(DocStoreError::Schema(SchemaError::InvalidFieldName { .. }))),
             "'{bad}' must be rejected"
@@ -148,16 +117,7 @@ async fn test_add_index_and_wait() {
     }
 
     // Add an index — background task builds it on existing data
-    store
-        .add_index(
-            "ns",
-            IndexSpec {
-                field: "status".to_owned(),
-                index_type: IndexType::Str,
-            },
-        )
-        .await
-        .unwrap();
+    store.add_index("ns", IndexSpec::new("status", IndexType::Str)).await.unwrap();
 
     // Schema must now include the index
     let loaded = store.load_schema("ns").unwrap();
@@ -231,7 +191,7 @@ async fn a_build_cut_short_is_finished_at_the_next_start() {
                 store.list_index("ns", key.namespace, &status_spec()).await.unwrap();
             } else {
                 let ns_id = store.load_schema("ns").unwrap().ns_id.unwrap();
-                let field_id = store.db.register_index_field(ns_id, "status", to_ivt(IndexType::Str)).unwrap();
+                let field_id = store.db.register_index_field(ns_id, "status", crate::IndexValueType::Str).unwrap();
                 let key = JobKey::field_build(ns_id, field_id);
                 store.start_job("ns", key, "status", &FieldBuildProgress::new(status_spec())).unwrap();
             }
@@ -273,10 +233,7 @@ async fn a_drop_waits_for_the_fields_build_and_a_re_add_starts_afresh() {
 }
 
 fn status_spec() -> IndexSpec {
-    IndexSpec {
-        field: "status".to_owned(),
-        index_type: IndexType::Str,
-    }
+    IndexSpec::new("status", IndexType::Str)
 }
 
 #[tokio::test]
@@ -294,16 +251,7 @@ async fn test_add_index_rebuild_spans_multiple_pages() {
             .unwrap();
     }
 
-    store
-        .add_index(
-            "ns",
-            IndexSpec {
-                field: "status".to_owned(),
-                index_type: IndexType::Str,
-            },
-        )
-        .await
-        .unwrap();
+    store.add_index("ns", IndexSpec::new("status", IndexType::Str)).await.unwrap();
 
     // Every document across the page boundary must be indexed, partitioned
     // correctly — no key skipped or double-counted at a page edge.
@@ -361,16 +309,7 @@ async fn test_add_index_covers_documents_whose_wal_was_reclaimed() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
-    store
-        .add_index(
-            "ns",
-            IndexSpec {
-                field: "status".to_owned(),
-                index_type: IndexType::Str,
-            },
-        )
-        .await
-        .unwrap();
+    store.add_index("ns", IndexSpec::new("status", IndexType::Str)).await.unwrap();
 
     let found = store.query("ns", "status = \"active\"", Pagination::default()).await.unwrap();
     assert_eq!(found.total, n as usize, "every existing document must be indexed");

@@ -188,6 +188,8 @@ pub use storage::value_log::sharded::ShardedValueLogError;
 
 // ── Index types ───────────────────────────────────────────────────────────────
 
+/// What an indexed field holds: one value of a type, or a list of them.
+pub use crate::field_index::IndexFieldType;
 /// Discriminant used when registering a field index.
 pub use crate::field_index::IndexValueType;
 
@@ -297,7 +299,7 @@ pub use storage::value_log::SegmentStats;
 pub use doc_store::{
     AttributeDef, AttributeType, AuditEvent, AuditRecord, BuildStatus, CursorPage, DocId, DocStore, DocStoreError, DocStoreSchema,
     FieldBuildProgress, IndexKind, IndexSpec, IndexType, JobRecord, KeyType, KvKeyType, KvStoreSchema, KvValueType, LifecycleConfig, MAX_INDICES,
-    MAX_STR_KEY_LEN, MetricsHistory, NamespaceState, Page, Pagination, SchemaAmendment, SchemaError, StoreType, StrKey,
+    MAX_LIST_VALUES, MAX_STR_KEY_LEN, MetricsHistory, NamespaceState, Page, Pagination, SchemaAmendment, SchemaError, StoreType, StrKey,
 };
 
 // Document-store types that only exist alongside `semantic-search`.

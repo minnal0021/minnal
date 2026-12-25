@@ -114,10 +114,7 @@ async fn test_import_schema_too_many_indices_rejected() {
     let store = open_fresh(db_dir.path()).await;
 
     let indices = (0..=crate::doc_store::schema::MAX_INDICES)
-        .map(|i| IndexSpec {
-            field: format!("f{i}"),
-            index_type: IndexType::Int,
-        })
+        .map(|i| IndexSpec::new(format!("f{i}"), IndexType::Int))
         .collect();
     let err = store.create(make_schema("too_many", indices)).await.unwrap_err();
     assert!(matches!(
@@ -131,16 +128,7 @@ async fn test_import_schema_duplicate_index_field_rejected() {
     let db_dir = TempDir::new().unwrap();
     let store = open_fresh(db_dir.path()).await;
 
-    let indices = vec![
-        IndexSpec {
-            field: "status".to_owned(),
-            index_type: IndexType::Str,
-        },
-        IndexSpec {
-            field: "status".to_owned(),
-            index_type: IndexType::Str,
-        },
-    ];
+    let indices = vec![IndexSpec::new("status", IndexType::Str), IndexSpec::new("status", IndexType::Str)];
     let err = store.create(make_schema("dup_field", indices)).await.unwrap_err();
     assert!(matches!(
         err,
@@ -162,21 +150,13 @@ async fn test_add_index_removes_field_from_attributes() {
     schema.attributes.push(crate::doc_store::schema::AttributeDef {
         name: "agency".to_owned(),
         attr_type: crate::doc_store::schema::AttributeType::Str,
+        list: false,
         description: None,
     });
     store.create(schema).await.unwrap();
 
     // Add an index on "agency" — this must remove it from attributes.
-    store
-        .add_index(
-            "agency_ns",
-            IndexSpec {
-                field: "agency".to_owned(),
-                index_type: IndexType::Str,
-            },
-        )
-        .await
-        .unwrap();
+    store.add_index("agency_ns", IndexSpec::new("agency", IndexType::Str)).await.unwrap();
 
     let stored = store.get_schema("agency_ns").unwrap();
     assert!(
@@ -204,12 +184,10 @@ async fn test_create_with_field_in_both_attributes_and_indices_is_rejected() {
         attributes: vec![crate::doc_store::schema::AttributeDef {
             name: "agency".to_owned(),
             attr_type: crate::doc_store::schema::AttributeType::Str,
+            list: false,
             description: None,
         }],
-        indices: vec![IndexSpec {
-            field: "agency".to_owned(),
-            index_type: IndexType::Str,
-        }],
+        indices: vec![IndexSpec::new("agency", IndexType::Str)],
         semantic_search_enabled: false,
         embedding_fields: vec![],
         vector_index: None,

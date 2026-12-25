@@ -50,4 +50,4 @@ pub use self::overlay_budget::{IndexOverlayBudget, IndexOverlayStats};
 pub use self::predicate::Predicate;
 pub use self::rowmap::RowMap;
 pub use self::typed_index::FieldIndex;
-pub use self::value::{IndexValue, IndexValueType};
+pub use self::value::{IndexFieldType, IndexValue, IndexValueType};

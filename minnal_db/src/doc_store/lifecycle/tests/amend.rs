@@ -17,6 +17,7 @@ async fn test_amend_add_and_remove_attribute() {
             SchemaAmendment::AddAttribute {
                 name: "email".to_owned(),
                 attr_type: AttributeType::Str,
+                list: false,
                 description: None,
             },
         )
@@ -40,13 +41,7 @@ async fn test_amend_cannot_remove_indexed_attribute() {
     let db_dir = TempDir::new().unwrap();
     let store = open_fresh(db_dir.path()).await;
     store
-        .create(make_schema(
-            "ns",
-            vec![IndexSpec {
-                field: "status".to_owned(),
-                index_type: IndexType::Str,
-            }],
-        ))
+        .create(make_schema("ns", vec![IndexSpec::new("status", IndexType::Str)]))
         .await
         .unwrap();
 

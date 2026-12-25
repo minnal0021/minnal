@@ -85,14 +85,15 @@ impl DocStore {
             Some(meta) => meta.field_id,
             None => {
                 self.jobs.check_start(self, namespace, JobKey::field_build(ns_id, FieldId::MAX))?;
-                self.db.register_index_field(ns_id, &spec.field, to_ivt(spec.index_type))?
+                self.db.register_index_field(ns_id, &spec.field, field_type(&spec))?
             }
         };
         let key = JobKey::field_build(ns_id, field_id);
         self.start_job(namespace, key, &spec.field, &FieldBuildProgress::new(spec.clone()))?;
         info!(
-            "adding index '{}' (type={:?}, field_id={field_id}) to namespace '{namespace}' (ns_id={ns_id})",
-            spec.field, spec.index_type
+            "adding index '{}' (type={}, field_id={field_id}) to namespace '{namespace}' (ns_id={ns_id})",
+            spec.field,
+            field_type(&spec)
         );
         Ok(key)
     }
@@ -143,11 +144,12 @@ impl DocStore {
     /// schema (moving the field out of the plain attributes). Done already,
     /// nothing changes.
     pub(in crate::doc_store) async fn list_index(&self, namespace: &str, ns_id: NamespaceId, spec: &IndexSpec) -> Result<(), DocStoreError> {
-        let ivt = to_ivt(spec.index_type);
-        let field_id = self.db.register_index_field(ns_id, &spec.field, ivt)?;
+        let field_id = self.db.register_index_field(ns_id, &spec.field, field_type(spec))?;
         if self.db.field_index_distinct_count(ns_id, field_id).is_none() {
-            let extractor = json_extractor(spec.field.clone(), spec.index_type);
-            self.db.activate_field_index_for_build(ns_id, field_id, ivt, extractor).await?;
+            let extractor = json_extractor(spec);
+            self.db
+                .activate_field_index_for_build(ns_id, field_id, field_type(spec), extractor)
+                .await?;
         }
         self.schemas.update_doc(namespace, |schema| {
             if schema.indices.iter().any(|s| s.field == spec.field) {
@@ -245,8 +247,12 @@ impl DocStore {
                 if !schema.attributes.iter().any(|a| a.name == spec.field) {
                     schema.attributes.push(crate::doc_store::schema::AttributeDef {
                         name: spec.field.clone(),
-                        attr_type: index_type_to_attr_type(spec.index_type),
-                        description: Some("previously indexed; field data is still present in stored documents".to_owned()),
+                        attr_type: spec.index_type.into(),
+                        list: spec.list,
+                        description: Some(
+                            spec.description
+                                .unwrap_or_else(|| "previously indexed; field data is still present in stored documents".to_owned()),
+                        ),
                     });
                 }
             }
