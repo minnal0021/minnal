@@ -266,6 +266,7 @@ mod tests {
             attributes: vec![crate::doc_store::schema::AttributeDef {
                 name: "title".to_owned(),
                 attr_type: AttributeType::Str,
+                list: false,
                 description: None,
             }],
             indices: vec![],
@@ -465,6 +466,7 @@ mod tests {
             attributes: vec![crate::doc_store::schema::AttributeDef {
                 name: "title".to_owned(),
                 attr_type: AttributeType::Str,
+                list: false,
                 description: None,
             }],
             indices: vec![],
@@ -508,13 +510,7 @@ mod tests {
         let store = open_fresh(db_dir.path()).await;
 
         store
-            .create(make_schema(
-                "users",
-                vec![IndexSpec {
-                    field: "active".to_owned(),
-                    index_type: IndexType::Bool,
-                }],
-            ))
+            .create(make_schema("users", vec![IndexSpec::new("active", IndexType::Bool)]))
             .await
             .unwrap();
 

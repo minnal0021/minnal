@@ -93,7 +93,7 @@ pub use self::key::{DocId, MAX_STR_KEY_LEN, StrKey};
 // ── Schema types ───────────────────────────────────────────────────────────
 pub use self::schema::{
     AttributeDef, AttributeType, DocStoreSchema, IndexKind, IndexSpec, IndexType, KeyType, KvKeyType, KvStoreSchema, KvValueType, MAX_INDICES,
-    SchemaAmendment, StoreType,
+    MAX_LIST_VALUES, SchemaAmendment, StoreType,
 };
 
 // ── Pagination types ───────────────────────────────────────────────────────

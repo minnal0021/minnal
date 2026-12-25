@@ -19,7 +19,7 @@ use super::catalog::{self, CATALOG_NAMESPACE, CatalogEntry, CatalogWrite};
 use super::schema::{NamespaceSchema, Registered};
 use super::{NamespaceId, SMALL_NAMESPACE_BUCKETS, bucket_count_problem};
 use crate::error::{KVError, Result};
-use crate::field_index::{FieldId, IndexValueType};
+use crate::field_index::{FieldId, IndexFieldType};
 
 /// Default namespace name, always present with the fixed id [`NamespaceId::DEFAULT`].
 pub const DEFAULT_NAMESPACE: &str = "default";
@@ -345,12 +345,12 @@ impl NamespaceRegistry {
     ///
     /// Idempotent: if the field already exists with the same type the existing
     /// [`FieldId`] is returned without error.
-    pub fn register_schema_field(&mut self, ns_id: NamespaceId, field_name: &str, field_type: IndexValueType) -> Result<FieldId> {
+    pub fn register_schema_field(&mut self, ns_id: NamespaceId, field_name: &str, field_type: impl Into<IndexFieldType>) -> Result<FieldId> {
         let mut schema = self
             .schemas
             .remove(&ns_id)
             .ok_or_else(|| KVError::Serialization(format!("Namespace {} not found", ns_id)))?;
-        let registered = schema.register_field(field_name, field_type, || self.allocate_id());
+        let registered = schema.register_field(field_name, field_type.into(), || self.allocate_id());
         self.schemas.insert(ns_id, schema);
         match registered? {
             Registered::Unchanged(id) => Ok(id),

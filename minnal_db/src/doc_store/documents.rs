@@ -38,7 +38,8 @@ impl DocStore {
     ///
     /// When semantic search is configured and the namespace has
     /// `semantic_search_enabled = true`, a pending embedding queue entry is
-    /// enqueued first, then the document is written.  The background
+    /// enqueued first, then the document is written, unless the document's
+    /// vectors were already made from the same text.  The background
     /// `VecIndexWorker` processes the queue entry asynchronously — the vector
     /// index is eventually consistent with the document store.  A crash between
     /// the two writes leaves a queue entry for text the store never received;
@@ -68,7 +69,7 @@ impl DocStore {
                     // embed, of the document's older text.
                     self.clear_doc_vectors_if_any(namespace, &key).await?;
                 } else {
-                    vector_kv::enqueue_embed(&self.db, namespace, &key, &text).await?;
+                    vector_kv::enqueue_embed_if_changed(&self.db, namespace, &key, &text).await?;
                 }
                 ns.put(key.clone(), value).await?;
                 return Ok(());
@@ -108,7 +109,7 @@ impl DocStore {
                 if text.is_empty() {
                     self.clear_doc_vectors_if_any(namespace, &key).await?;
                 } else {
-                    vector_kv::enqueue_embed(&self.db, namespace, &key, &text).await?;
+                    vector_kv::enqueue_embed_if_changed(&self.db, namespace, &key, &text).await?;
                 }
                 ns.put_no_wal(key, value).await?;
                 return Ok(());

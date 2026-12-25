@@ -15,16 +15,7 @@ async fn seeded(db_dir: &Path) -> (Arc<DocStore>, Vec<(u128, bool, i64)>) {
     let store = open_fresh(db_dir).await;
     let mut schema = make_schema(
         "events",
-        vec![
-            IndexSpec {
-                field: "active".to_owned(),
-                index_type: IndexType::Bool,
-            },
-            IndexSpec {
-                field: "tier".to_owned(),
-                index_type: IndexType::Int,
-            },
-        ],
+        vec![IndexSpec::new("active", IndexType::Bool), IndexSpec::new("tier", IndexType::Int)],
     );
     schema.key_type = KeyType::Uuid;
     store.create(schema).await.unwrap();
@@ -221,10 +212,7 @@ async fn drop_all_resets_the_row_map() {
 async fn reindex_all_is_refused_while_a_build_runs() {
     let db_dir = TempDir::new().unwrap();
     let (store, live) = seeded(db_dir.path()).await;
-    let spec = IndexSpec {
-        field: "extra".to_owned(),
-        index_type: IndexType::Int,
-    };
+    let spec = IndexSpec::new("extra", IndexType::Int);
     store.start_field_build("events", spec).unwrap();
     assert!(matches!(
         store.reindex_all_attribute_indices("events").await,
@@ -268,13 +256,7 @@ async fn reindex_all_under_concurrent_writes_leaves_no_stale_entries() {
     use std::sync::Arc;
     let db_dir = TempDir::new().unwrap();
     let store = Arc::new(open_fresh(db_dir.path()).await);
-    let mut schema = make_schema(
-        "rw",
-        vec![IndexSpec {
-            field: "y".to_owned(),
-            index_type: IndexType::Int,
-        }],
-    );
+    let mut schema = make_schema("rw", vec![IndexSpec::new("y", IndexType::Int)]);
     schema.key_type = KeyType::Str;
     store.create(schema).await.unwrap();
     const KEYS: usize = 1500;

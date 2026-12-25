@@ -78,7 +78,7 @@ An index begins with a field definition (`minnal_db/src/namespace/registry.rs`):
 pub struct FieldDef {
     pub field_id: FieldId,           // unique u32, monotonically increasing, never reused
     pub field_name: String,
-    pub field_type: IndexValueType,  // Bool | Int | Str
+    pub field_type: IndexFieldType,  // Bool | Int | Str, or a list of one
 }
 ```
 
@@ -96,7 +96,11 @@ separate bookkeeping. See `minnal_db/docs/System-Catalog-Design.md`.
 
 A field's type is one of three, drawn from `IndexValueType` in
 `value.rs`: `Bool`, `Int` (an i64), and `Str`. These match the variants
-of the `IndexValue` enum that the rest of the crate operates on.
+of the `IndexValue` enum that the rest of the crate operates on. A field may
+also hold a **list** of one of these types, and a document is then listed under
+each value it has. Every field also keeps the set of documents that lack it, which
+is what `IS MISSING` returns. [`List-Fields-Design.md`](List-Fields-Design.md)
+explains both.
 
 ---
 
@@ -383,7 +387,7 @@ container blob is validated by rkyv's checked access when it is read. The
 the map without an aligned copy. Neither store has a log of its own: both are
 derived from the KV data, and the engine's WAL rebuilds them after a crash (§8).
 
-The on-disk format version (in the `MINNALBS` header) is 2. A store with any
+The on-disk format version (in the `MINNALBS` header) is 3. A store with any
 other version refuses to open; delete the field's directory and rebuild it.
 
 ---

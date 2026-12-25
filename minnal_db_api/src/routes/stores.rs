@@ -129,6 +129,9 @@ pub(crate) enum AmendRequest {
     AddAttribute {
         name: String,
         attr_type: AttributeType,
+        /// Whether the field holds an array of `attr_type` values.
+        #[serde(default)]
+        list: bool,
         description: Option<String>,
     },
     RemoveAttribute {
@@ -137,6 +140,9 @@ pub(crate) enum AmendRequest {
     UpdateAttribute {
         name: String,
         attr_type: AttributeType,
+        /// Whether the field holds an array of `attr_type` values.
+        #[serde(default)]
+        list: bool,
         description: Option<String>,
     },
     AddEmbeddingAttribute {
@@ -167,20 +173,24 @@ impl From<AmendRequest> for SchemaAmendment {
             AmendRequest::AddAttribute {
                 name,
                 attr_type,
+                list,
                 description,
             } => SchemaAmendment::AddAttribute {
                 name,
                 attr_type,
+                list,
                 description,
             },
             AmendRequest::RemoveAttribute { name } => SchemaAmendment::RemoveAttribute { name },
             AmendRequest::UpdateAttribute {
                 name,
                 attr_type,
+                list,
                 description,
             } => SchemaAmendment::UpdateAttribute {
                 name,
                 attr_type,
+                list,
                 description,
             },
             AmendRequest::AddEmbeddingAttribute {

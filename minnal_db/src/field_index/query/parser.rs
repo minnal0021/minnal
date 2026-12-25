@@ -13,6 +13,12 @@ pub enum Op {
     Gt,
     Ge,
     In,
+    /// `CONTAINS value`: the list holds the value.
+    Contains,
+    /// `CONTAINS ANY (..)`: the list holds at least one of them.
+    ContainsAny,
+    /// `CONTAINS ALL (..)`: the list holds every one of them.
+    ContainsAll,
 }
 
 impl std::fmt::Display for Op {
@@ -25,6 +31,9 @@ impl std::fmt::Display for Op {
             Op::Gt => ">",
             Op::Ge => ">=",
             Op::In => "IN",
+            Op::Contains => "CONTAINS",
+            Op::ContainsAny => "CONTAINS ANY",
+            Op::ContainsAll => "CONTAINS ALL",
         };
         f.write_str(s)
     }
@@ -39,7 +48,7 @@ pub enum RawValue {
     Str(String),
     Int(i64),
     Bool(bool),
-    /// Used exclusively by the `IN` operator.
+    /// Used by `IN`, `CONTAINS ANY` and `CONTAINS ALL`.
     List(Vec<RawValue>),
 }
 
@@ -56,8 +65,9 @@ pub enum RawValue {
 /// or_expr   = and_expr ( "OR" and_expr )*      // OR binds loosest
 /// and_expr  = term ( "AND" term )*             // AND binds tighter than OR
 /// term      = "NOT" term | "(" or_expr ")" | predicate   // NOT binds tightest
-/// predicate = FIELD OP VALUE
+/// predicate = FIELD OP VALUE | FIELD "IS" "MISSING"
 /// OP        = "=" | "!=" | "<" | "<=" | ">" | ">=" | "IN"
+///           | "CONTAINS" | "CONTAINS" "ANY" | "CONTAINS" "ALL"
 /// VALUE     = string | integer | bool | "(" value_list ")"
 /// ```
 #[derive(Debug, Clone, PartialEq)]
@@ -65,7 +75,15 @@ pub enum RawExpr {
     And(Box<RawExpr>, Box<RawExpr>),
     Or(Box<RawExpr>, Box<RawExpr>),
     Not(Box<RawExpr>),
-    Predicate { field: String, op: Op, value: RawValue },
+    Predicate {
+        field: String,
+        op: Op,
+        value: RawValue,
+    },
+    /// `FIELD IS MISSING`: the document has no value for the field.
+    IsMissing {
+        field: String,
+    },
 }
 
 // ── Complexity limits ──────────────────────────────────────────────────────
@@ -259,14 +277,42 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// predicate = FIELD OP VALUE
+    /// Whether the current token is `word`, in any case. The words of the list
+    /// operators are ordinary identifiers to the lexer: only their place makes
+    /// them operators, so a field may be called `any` or `missing`.
+    fn at_word(&self, word: &str) -> bool {
+        matches!(&self.current, Token::Ident(w) if w.eq_ignore_ascii_case(word))
+    }
+
+    /// predicate = FIELD OP VALUE | FIELD "IS" "MISSING"
     fn parse_predicate(&mut self) -> Result<RawExpr, QueryError> {
         let field = match self.advance()? {
             Token::Ident(name) => name,
             tok => return Err(QueryError::syntax(self.tok_pos, format!("expected field name, got {:?}", tok))),
         };
 
+        if self.at_word("IS") {
+            self.advance()?;
+            if !self.at_word("MISSING") {
+                return Err(QueryError::syntax(self.tok_pos, "expected MISSING after IS"));
+            }
+            self.advance()?;
+            self.add_node()?;
+            return Ok(RawExpr::IsMissing { field });
+        }
+
         let op = match self.advance()? {
+            Token::Ident(w) if w.eq_ignore_ascii_case("CONTAINS") => {
+                if self.at_word("ANY") {
+                    self.advance()?;
+                    Op::ContainsAny
+                } else if self.at_word("ALL") {
+                    self.advance()?;
+                    Op::ContainsAll
+                } else {
+                    Op::Contains
+                }
+            }
             Token::Eq => Op::Eq,
             Token::Ne => Op::Ne,
             Token::Lt => Op::Lt,
@@ -277,21 +323,30 @@ impl<'a> Parser<'a> {
             tok => {
                 return Err(QueryError::syntax(
                     self.tok_pos,
-                    format!("expected comparison operator (=, !=, <, <=, >, >=, IN), got {:?}", tok),
+                    format!(
+                        "expected comparison operator (=, !=, <, <=, >, >=, IN, CONTAINS, IS MISSING), got {:?}",
+                        tok
+                    ),
                 ));
             }
         };
 
-        let value = if op == Op::In { self.parse_in_list()? } else { self.parse_scalar()? };
+        let value = match op {
+            Op::In | Op::ContainsAny | Op::ContainsAll => self.parse_value_list(&op)?,
+            _ => self.parse_scalar()?,
+        };
 
         self.add_node()?;
         Ok(RawExpr::Predicate { field, op, value })
     }
 
-    /// IN "(" scalar ("," scalar)* ")"
-    fn parse_in_list(&mut self) -> Result<RawValue, QueryError> {
+    /// The `"(" scalar ("," scalar)* ")"` after `op`.
+    fn parse_value_list(&mut self, op: &Op) -> Result<RawValue, QueryError> {
         if self.current != Token::LParen {
-            return Err(QueryError::syntax(self.tok_pos, "IN requires a parenthesised list: IN (val1, val2, ...)"));
+            return Err(QueryError::syntax(
+                self.tok_pos,
+                format!("{op} requires a parenthesised list: {op} (val1, val2, ...)"),
+            ));
         }
         self.advance()?;
 
@@ -309,7 +364,7 @@ impl<'a> Parser<'a> {
                 other => {
                     return Err(QueryError::syntax(
                         self.tok_pos,
-                        format!("expected ',' or ')' in IN list, got {:?}", other),
+                        format!("expected ',' or ')' in {op} list, got {:?}", other),
                     ));
                 }
             }

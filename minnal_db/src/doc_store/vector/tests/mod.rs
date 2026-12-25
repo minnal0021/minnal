@@ -15,6 +15,8 @@ mod queue;
 #[cfg(feature = "semantic-search")]
 mod reindex;
 #[cfg(feature = "semantic-search")]
+mod unchanged_text;
+#[cfg(feature = "semantic-search")]
 mod writes;
 
 /// Helper: create a semantic-search-enabled doc schema with a `title` field.
@@ -28,6 +30,7 @@ async fn create_semantic_schema(store: &DocStore, namespace: &str) {
         attributes: vec![crate::doc_store::schema::AttributeDef {
             name: "title".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         }],
         indices: vec![],

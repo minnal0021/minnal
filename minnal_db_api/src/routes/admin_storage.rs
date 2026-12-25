@@ -530,7 +530,7 @@ impl FieldInfo {
         Self {
             field_id: m.field_id,
             field_name: m.field_name,
-            field_type: format!("{:?}", m.field_type),
+            field_type: m.field_type.to_string(),
             distinct_count,
         }
     }
@@ -1037,7 +1037,7 @@ pub async fn index_waste(State(state): State<AppState>) -> impl IntoResponse {
                     let waste = state.store.field_index_waste(name, &m.field_name);
                     FieldWasteInfo {
                         field_id: m.field_id,
-                        field_type: format!("{:?}", m.field_type),
+                        field_type: m.field_type.to_string(),
                         bitmap_waste_ratio: waste.map(|(b, _)| b),
                         keymap_waste_ratio: waste.map(|(_, k)| k),
                         over_threshold: waste.is_some_and(|(b, k)| b >= threshold || k >= threshold),

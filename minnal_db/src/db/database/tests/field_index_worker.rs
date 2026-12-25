@@ -144,7 +144,7 @@ fn a_writer_applies_its_fields_queue_once_it_is_past_the_cap() {
         queue.push(
             b"filler",
             1_000_000 + row,
-            QueuedChange::Insert(IndexValue::Str("filler".into())),
+            QueuedChange::Insert(Some(IndexValue::Str("filler".into()))),
             None,
             0,
         );

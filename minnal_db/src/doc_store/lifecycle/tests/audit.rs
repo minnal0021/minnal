@@ -13,10 +13,7 @@ async fn a_stores_life_is_in_the_audit_log_after_it_is_gone() {
     let store = open_fresh(db_dir.path()).await;
     store.create(make_schema("a", vec![])).await.unwrap();
     store.create(make_schema("b", vec![])).await.unwrap();
-    let spec = IndexSpec {
-        field: "status".to_owned(),
-        index_type: IndexType::Str,
-    };
+    let spec = IndexSpec::new("status", IndexType::Str);
     store.add_index("a", spec).await.unwrap();
     store.remove("a").await.unwrap();
 

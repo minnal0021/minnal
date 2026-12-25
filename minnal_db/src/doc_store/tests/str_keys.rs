@@ -35,10 +35,7 @@ fn sk(s: &str) -> DocId {
 }
 
 fn status_index() -> Vec<IndexSpec> {
-    vec![IndexSpec {
-        field: "status".to_owned(),
-        index_type: IndexType::Str,
-    }]
+    vec![IndexSpec::new("status", IndexType::Str)]
 }
 
 /// Collect the string form of every ID in a result set.
@@ -316,6 +313,7 @@ async fn semantic_search_delete_path_handles_string_ids() {
         attributes: vec![crate::doc_store::schema::AttributeDef {
             name: "title".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         }],
         indices: vec![],

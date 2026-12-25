@@ -9,7 +9,7 @@ Provides per-field bitmap indexes over document key-spaces and a predicate query
 | `mod.rs` | Public re-exports |
 | `typed_index.rs` | `FieldIndex<V>` — per-field bitmap index (`BTreeMap<V, slot>` + blob-backed bitmaps + an in-memory **overlay** of bitmaps changed since the last spill) |
 | `dyn_index.rs` | `DynFieldIndex` (type-erased field index) |
-| `value.rs` | `IndexValue`, `IndexValueType` |
+| `value.rs` | `IndexValue` (a scalar, or `List`), `IndexValueType`, `IndexFieldType` (a value type, or a list of one) |
 | `predicate.rs` | `Predicate` — a single field predicate (eq, ne, lt, le, gt, ge, between, in) |
 | `query/lexer.rs` | Tokeniser for the query string DSL |
 | `query/parser.rs` | Parser: query string → `RawExpr` AST (`Op`, `RawValue`) |
@@ -17,7 +17,7 @@ Provides per-field bitmap indexes over document key-spaces and a predicate query
 | `bitmap/mod.rs` | `RoaringBitmap` — **custom** from-scratch Roaring implementation over a `u128` keyspace (no `roaring` crate dependency); backed by a `ContainerMap`, always on the heap; field indexes persist bitmaps through `BlobStore` |
 | `bitmap/container/` | The three container types (`Array`, `Bitset`, `Run`) + the `Container` enum dispatch and all cross-type set ops (`mod.rs`, `array.rs`, `bitset.rs`, `run.rs`, `ops.rs`) |
 | `bitmap/container_map.rs` | `ContainerMap` — sorted `u128 → Container` heap map behind one bitmap, changed in place, with cached cardinality and heap size. Do not add a backing that keeps a copy per change: an append-only mapped one (removed, it had no callers) cost 514 MiB for an 8 KB bitmap after 65,536 inserts (`memory_is_the_bitmaps_size_not_its_history`) |
-| `blob_store.rs` | `BlobStore` — mmap-backed `u128 → bytes` two-file store; holds each `FieldIndex`'s bitmaps off-heap in the **directory** layout (`BlobLayout::Directory`: slot → directory blob → container blobs; the keymap uses `Flat`). Space accounting, open-time repair and compaction read directories. On-disk `VERSION` 2. Crash-ordered writes (`append_value` → `sync_values` → `set_slot` → `sync_keys`), checksummed slots, repair at open. |
+| `blob_store.rs` | `BlobStore` — mmap-backed `u128 → bytes` two-file store; holds each `FieldIndex`'s bitmaps off-heap in the **directory** layout (`BlobLayout::Directory`: slot → directory blob → container blobs; the keymap uses `Flat`). Space accounting, open-time repair and compaction read directories. On-disk `VERSION` 3. Crash-ordered writes (`append_value` → `sync_values` → `set_slot` → `sync_keys`), checksummed slots, repair at open. |
 | `growable_mmap.rs` | `GrowableMmap` — the growable mapped region shared by `BlobStore` and `RowMap` |
 | `docs/` | Architecture and write-back design docs |
 | `overlay_budget.rs` | `IndexOverlayBudget` — one atomic byte counter per `Database`, shared by every field's overlay, with a soft limit (request a checkpoint) and a hard limit (whoever applies a change, normally the field-index worker, spills that field) |
@@ -105,7 +105,19 @@ RECOVERY (on open)                                         [index + minnal_db]
 
 ## Supported value types (`IndexValueType`)
 
-`Bool`, `Int` (i64), `Str` — matching the `IndexValue` enum variants in `value.rs`.
+`Bool`, `Int` (i64), `Str` — matching the `IndexValue` enum variants in `value.rs`. A field holds one value or a list (`IndexFieldType::list`, `IndexValue::List`); an extractor's `None` is *absent*, `List([])` is *known to be empty*.
+
+## Reserved entries (list fields, `IS MISSING`)
+
+Design: `docs/List-Fields-Design.md`. Two bitmaps per field sit in the bitmap store under fixed slots (`typed_index::Reserved`: `Absent` = `u128::MAX`, `Empty` = `u128::MAX - 1`) with no keymap entry. Load-bearing:
+
+- **Every live document is in the index**: under its values, *empty* or *absent*. So a write path must queue a change for a document without the field too (`QueuedChange::Insert(None)`, `Set(None)`, `Remove(None)`); skipping `None` makes `IS MISSING` miss it, or go on finding a deleted one.
+- **`reconcile_at_open` and `next_slot` must skip the reserved slots**: they have no value, so they would be removed as orphans, or push `next_slot` past `u128::MAX`.
+- **"Is this index empty" is `DynFieldIndex::is_empty`, never `distinct_count() == 0`**: an index can hold only absent rows.
+- **`for_each_bitmap` includes *empty* and not *absent***: it is the `NOT` universe (documents with a value). A pass over every row (the full rebuild's orphan scan) must add `absent_rows()`.
+- **One change carries a whole list** (`RowChange::Update` diffs the two), applied under one hold of the field's lock and checked whole before anything is inserted.
+
+Guards: `field_index/dyn_index/list_tests.rs`, `field_index/query/list_tests.rs`, `db/database/tests/list_fields.rs` (crash replay, repair, expiry), `doc_store/tests/list_fields.rs` (every query against a scan of the documents).
 
 ## Query DSL (parsed by `query/`)
 
@@ -113,7 +125,7 @@ The string DSL is used by `minnal_doc_store` to accept structured query strings 
 
 **Operator precedence is the conventional boolean ordering: `NOT` > `AND` > `OR`** (`NOT` binds tightest, `OR` loosest). So `a = 1 OR b = 2 AND c = 3` means `a = 1 OR (b = 2 AND c = 3)`, and `NOT a = 1 AND b = 2` means `(NOT a = 1) AND b = 2`. `AND` and `OR` are each left-associative; use parentheses to override grouping. (The evaluator validates the **whole** AST before evaluating, and AND short-circuits only after validation — see `query/eval.rs`.)
 
-**`NOT` uses document-store semantics, not SQL.** `NOT` is complemented against a universe scoped to the fields the inner expression references, so `NOT status = "active"` returns rows that **have a `status` value** other than `"active"` — a row with **no `status` field is excluded** (a missing field is "no value", not "a differing value"). There is no `EXISTS`/`MISSING` operator yet; add one if you need to match rows by field presence. See the `parse_and_evaluate` rustdoc in `query/eval.rs`.
+**`NOT` uses document-store semantics, not SQL.** `NOT` is complemented against a universe scoped to the fields the inner expression references, so `NOT status = "active"` returns rows that **have a `status` value** other than `"active"` — a row with **no `status` field is excluded** (a missing field is "no value", not "a differing value"). `field IS MISSING` finds those rows; inside a `NOT` it adds the field's absent rows to the universe, so `NOT NOT x IS MISSING` is `x IS MISSING`. On a list field only `CONTAINS`, `CONTAINS ANY`, `CONTAINS ALL` and `IS MISSING` are allowed (`=`/`!=`/`IN`/comparisons are `QueryError::ListField`: `!=` as the union of the other values would be wrong for lists). These words are not lexer keywords, so fields may have their names. See the `parse_and_evaluate` rustdoc in `query/eval.rs`.
 
 ### Query complexity is capped — the whole pipeline is recursive
 
@@ -142,7 +154,7 @@ Why: before the overlay, every insert re-serialised and appended the whole bitma
 
 The budget (`thresholds.index_overlay_soft_bytes` 32 MiB / `index_overlay_hard_bytes` 64 MiB) is **one counter per `Database`**, shared by every field (`Database::index_overlay_budget`, set on each `DynFieldIndex` at activation). It charges each overlay container's heap bytes plus a fixed overhead, each slot's overhead, and its cached directory. Soft → `IndexCheckpointTrigger::request()` (uncapped; fires even with backpressure disabled). Hard → `spill_if_over_budget` on the thread that applied the change (normally the field-index worker's), under the field's write lock, including the two msyncs. The store's write path queues each change under its value-log bucket lock (so a key's changes land in version order) and returns; the field-index worker applies the queue (`kv_store/index_queue.rs`: `apply_without_spill` per change, a batch per hold, then one `spill_if_over_budget`), so the hard-limit spill runs on the worker, not on a writer (except a writer past `QUEUE_CAP` or with no worker, which applies the queue itself). WAL replay and the other `DynFieldIndex` write methods spill inline. A soft limit above the hard one is clamped; a hard limit of 0 spills every write. `IndexOverlayBudget::stats()` (peak, soft crossings, hard spills and their time) is served under `index_overlay` in `GET /admin/storage/ops-metrics`.
 
-**Format version.** `BlobStore` `VERSION` is 2 (directory layout). A version-1 store fails `validate_open` with `InvalidData` and the field cannot activate — greenfield: delete the database (or the field's directory) and rebuild. There is no migration.
+**Format version.** `BlobStore` `VERSION` is 3 (directory layout; every document without the field is under the *absent* entry). An older store fails `validate_open` with `InvalidData` and the field cannot activate — greenfield: delete the database (or the field's directory) and rebuild. There is no migration.
 
 `BlobStore::compact()` rebuilds the value region from live slots only, clears tombstones, and shrinks the file. `BlobStore::waste_ratio()` reports the reclaimable fraction (alignment padding counts as live). The checkpoint calls `DynFieldIndex::maybe_compact` per field when waste crosses `ThresholdConfig::index_blob_waste_threshold` (percent, default 50). `AsyncDb::checkpoint_index()` forces a flush+compaction on demand.
 

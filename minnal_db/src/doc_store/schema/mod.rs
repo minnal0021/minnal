@@ -19,7 +19,11 @@ use crate::doc_store::error::SchemaError;
 pub use crate::doc_store::schema::kv::{KvKeyType, KvStoreSchema, KvValueType};
 
 /// Maximum number of indices allowed per document store.
-pub const MAX_INDICES: usize = 5;
+pub const MAX_INDICES: usize = 10;
+
+/// Most values a document may give an indexed list field, repeats included.
+/// Each is an entry its write queues work for.
+pub const MAX_LIST_VALUES: usize = 64;
 
 /// The kind of store a schema describes.
 ///
@@ -133,6 +137,9 @@ pub struct AttributeDef {
     pub name: String,
     /// Declared value type — used for documentation and future validation.
     pub attr_type: AttributeType,
+    /// Whether the field holds a JSON array of `attr_type` values.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list: bool,
     /// Optional human-readable description.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -143,8 +150,44 @@ pub struct AttributeDef {
 pub struct IndexSpec {
     /// The top-level JSON attribute name to index (e.g. `"status"`, `"age"`).
     pub field: String,
-    /// The value type used by the index engine for this field.
+    /// The value type used by the index engine for this field: of its value, or
+    /// of each value of its list.
     pub index_type: IndexType,
+    /// Whether the field holds a JSON array of `index_type` values, at most
+    /// [`MAX_LIST_VALUES`]. Queried with `CONTAINS`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list: bool,
+    /// What the field means, for people and programs choosing a field to query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl IndexSpec {
+    /// An index on a field that holds one value.
+    pub fn new(field: impl Into<String>, index_type: IndexType) -> Self {
+        Self {
+            field: field.into(),
+            index_type,
+            list: false,
+            description: None,
+        }
+    }
+
+    /// An index on a field that holds a list of values.
+    pub fn list(field: impl Into<String>, index_type: IndexType) -> Self {
+        Self {
+            list: true,
+            ..Self::new(field, index_type)
+        }
+    }
+
+    /// The same index, described.
+    pub fn with_description(self, description: impl Into<String>) -> Self {
+        Self {
+            description: Some(description.into()),
+            ..self
+        }
+    }
 }
 
 /// A single schema change applied by `DocStore::amend`.
@@ -159,6 +202,8 @@ pub enum SchemaAmendment {
     AddAttribute {
         name: String,
         attr_type: AttributeType,
+        #[serde(default)]
+        list: bool,
         description: Option<String>,
     },
     /// Remove a non-indexed attribute.  Fails if the name has an active index.
@@ -168,6 +213,8 @@ pub enum SchemaAmendment {
     UpdateAttribute {
         name: String,
         attr_type: AttributeType,
+        #[serde(default)]
+        list: bool,
         description: Option<String>,
     },
     /// Add a new `str` attribute and register it as an embedding field for
@@ -320,7 +367,7 @@ impl DocStoreSchema {
             let str_attributes: std::collections::HashSet<&str> = self
                 .attributes
                 .iter()
-                .filter(|a| a.attr_type == AttributeType::Str)
+                .filter(|a| a.attr_type == AttributeType::Str && !a.list)
                 .map(|a| a.name.as_str())
                 .collect();
 
@@ -397,6 +444,7 @@ impl DocStoreSchema {
             SchemaAmendment::AddAttribute {
                 name,
                 attr_type,
+                list,
                 description,
             } => {
                 if indexed.contains(name.as_str()) {
@@ -408,6 +456,7 @@ impl DocStoreSchema {
                 self.attributes.push(AttributeDef {
                     name,
                     attr_type,
+                    list,
                     description,
                 });
                 Ok(())
@@ -426,6 +475,7 @@ impl DocStoreSchema {
             SchemaAmendment::UpdateAttribute {
                 name,
                 attr_type,
+                list,
                 description,
             } => {
                 if indexed.contains(name.as_str()) {
@@ -434,6 +484,7 @@ impl DocStoreSchema {
                 match self.attributes.iter_mut().find(|a| a.name == name) {
                     Some(attr) => {
                         attr.attr_type = attr_type;
+                        attr.list = list;
                         attr.description = description;
                         Ok(())
                     }
@@ -471,6 +522,7 @@ impl DocStoreSchema {
                 self.attributes.push(AttributeDef {
                     name: name.clone(),
                     attr_type: AttributeType::Str,
+                    list: false,
                     description,
                 });
                 self.embedding_fields.push(name);
@@ -500,7 +552,11 @@ impl DocStoreSchema {
                     if indexed.contains(name.as_str()) {
                         return Err(SchemaError::EmbeddingFieldConflict { field: name.clone() });
                     }
-                    if self.attributes.iter().any(|a| &a.name == name && a.attr_type != AttributeType::Str) {
+                    if self
+                        .attributes
+                        .iter()
+                        .any(|a| &a.name == name && (a.attr_type != AttributeType::Str || a.list))
+                    {
                         return Err(SchemaError::EmbeddingFieldNotString { field: name.clone() });
                     }
                 }
@@ -511,6 +567,7 @@ impl DocStoreSchema {
                         self.attributes.push(AttributeDef {
                             name: name.clone(),
                             attr_type: AttributeType::Str,
+                            list: false,
                             description: None,
                         });
                     }
@@ -545,20 +602,40 @@ fn json_type_name(val: &serde_json::Value) -> &'static str {
     }
 }
 
-impl IndexType {
-    fn expected_json_type(self) -> &'static str {
-        match self {
-            IndexType::Bool => "bool",
-            IndexType::Int => "integer",
-            IndexType::Str => "string",
+/// Check a present field's value against its declaration: one value of
+/// `attr_type`, or an array of them for a `list`.
+fn check_field(field: &str, attr_type: AttributeType, list: bool, val: &serde_json::Value) -> Result<(), SchemaError> {
+    if !list {
+        if attr_type.matches_value(val) {
+            return Ok(());
         }
+        return Err(SchemaError::FieldTypeMismatch {
+            field: field.to_owned(),
+            expected: attr_type.expected_json_type(),
+            actual: json_type_name(val),
+        });
     }
+    let values = val.as_array().ok_or_else(|| SchemaError::FieldTypeMismatch {
+        field: field.to_owned(),
+        expected: "array",
+        actual: json_type_name(val),
+    })?;
+    match values.iter().enumerate().find(|(_, v)| !attr_type.matches_value(v)) {
+        None => Ok(()),
+        Some((index, v)) => Err(SchemaError::FieldTypeMismatch {
+            field: format!("{field}[{index}]"),
+            expected: attr_type.expected_json_type(),
+            actual: json_type_name(v),
+        }),
+    }
+}
 
-    fn matches_value(self, val: &serde_json::Value) -> bool {
-        match self {
-            IndexType::Bool => val.is_boolean(),
-            IndexType::Int => val.as_i64().is_some(),
-            IndexType::Str => val.is_string(),
+impl From<IndexType> for AttributeType {
+    fn from(t: IndexType) -> Self {
+        match t {
+            IndexType::Bool => Self::Bool,
+            IndexType::Int => Self::Int,
+            IndexType::Str => Self::Str,
         }
     }
 }
@@ -649,9 +726,10 @@ impl DocStoreSchema {
     /// Rules:
     /// - `doc` must be a JSON object.
     /// - For every [`IndexSpec`]: if the field is present its JSON type must
-    ///   match the declared [`IndexType`] (`bool`, integer number, or string).
+    ///   match the declared [`IndexType`] (`bool`, integer number, or string), or
+    ///   for a list field be an array of at most [`MAX_LIST_VALUES`] of them.
     /// - For every [`AttributeDef`]: if the field is present its JSON type must
-    ///   match the declared [`AttributeType`].
+    ///   match the declared [`AttributeType`], or be an array of it.
     ///
     /// Fields that are absent from the document are not an error — they are
     /// simply omitted from the index / treated as missing attributes.
@@ -661,26 +739,22 @@ impl DocStoreSchema {
         }
 
         for spec in &self.indices {
-            if let Some(val) = doc.dot_get::<serde_json::Value>(&spec.field).unwrap_or(None)
-                && !spec.index_type.matches_value(&val)
-            {
-                return Err(SchemaError::FieldTypeMismatch {
-                    field: spec.field.clone(),
-                    expected: spec.index_type.expected_json_type(),
-                    actual: json_type_name(&val),
-                });
+            if let Some(val) = doc.dot_get::<serde_json::Value>(&spec.field).unwrap_or(None) {
+                let attr_type = AttributeType::from(spec.index_type);
+                check_field(&spec.field, attr_type, spec.list, &val)?;
+                if let Some(values) = val.as_array().filter(|v| v.len() > MAX_LIST_VALUES) {
+                    return Err(SchemaError::ListTooLong {
+                        field: spec.field.clone(),
+                        len: values.len(),
+                        max: MAX_LIST_VALUES,
+                    });
+                }
             }
         }
 
         for attr in &self.attributes {
-            if let Some(val) = doc.dot_get::<serde_json::Value>(&attr.name).unwrap_or(None)
-                && !attr.attr_type.matches_value(&val)
-            {
-                return Err(SchemaError::FieldTypeMismatch {
-                    field: attr.name.clone(),
-                    expected: attr.attr_type.expected_json_type(),
-                    actual: json_type_name(&val),
-                });
+            if let Some(val) = doc.dot_get::<serde_json::Value>(&attr.name).unwrap_or(None) {
+                check_field(&attr.name, attr.attr_type, attr.list, &val)?;
             }
         }
 
@@ -688,6 +762,8 @@ impl DocStoreSchema {
     }
 }
 
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,16 +798,7 @@ mod tests {
             ns_id: None,
             key_type: KeyType::Uuid,
             attributes: vec![],
-            indices: vec![
-                IndexSpec {
-                    field: "status".to_owned(),
-                    index_type: IndexType::Str,
-                },
-                IndexSpec {
-                    field: "price".to_owned(),
-                    index_type: IndexType::Int,
-                },
-            ],
+            indices: vec![IndexSpec::new("status", IndexType::Str), IndexSpec::new("price", IndexType::Int)],
             semantic_search_enabled: false,
             embedding_fields: vec![],
             vector_index: None,
@@ -787,44 +854,28 @@ mod tests {
     #[test]
     fn too_many_indices_is_rejected() {
         let mut s = valid_schema();
-        s.indices = (0..=MAX_INDICES)
-            .map(|i| IndexSpec {
-                field: format!("field_{i}"),
-                index_type: IndexType::Int,
-            })
-            .collect();
-        assert!(matches!(s.validate(), Err(SchemaError::TooManyIndices { count: 6, max: 5 })));
+        s.indices = (0..=MAX_INDICES).map(|i| IndexSpec::new(format!("field_{i}"), IndexType::Int)).collect();
+        assert!(matches!(s.validate(), Err(SchemaError::TooManyIndices { count: 11, max: 10 })));
     }
 
     #[test]
     fn exactly_max_indices_is_valid() {
         let mut s = valid_schema();
-        s.indices = (0..MAX_INDICES)
-            .map(|i| IndexSpec {
-                field: format!("field_{i}"),
-                index_type: IndexType::Bool,
-            })
-            .collect();
+        s.indices = (0..MAX_INDICES).map(|i| IndexSpec::new(format!("field_{i}"), IndexType::Bool)).collect();
         assert!(s.validate().is_ok());
     }
 
     #[test]
     fn empty_field_name_is_rejected() {
         let mut s = valid_schema();
-        s.indices.push(IndexSpec {
-            field: String::new(),
-            index_type: IndexType::Str,
-        });
+        s.indices.push(IndexSpec::new(String::new(), IndexType::Str));
         assert!(matches!(s.validate(), Err(SchemaError::EmptyFieldName { .. })));
     }
 
     #[test]
     fn duplicate_field_names_are_rejected() {
         let mut s = valid_schema();
-        s.indices.push(IndexSpec {
-            field: "status".to_owned(),
-            index_type: IndexType::Bool,
-        });
+        s.indices.push(IndexSpec::new("status", IndexType::Bool));
         assert!(matches!(s.validate(), Err(SchemaError::DuplicateFieldName { .. })));
     }
 
@@ -855,18 +906,9 @@ mod tests {
             key_type: KeyType::U64,
             attributes: vec![],
             indices: vec![
-                IndexSpec {
-                    field: "active".to_owned(),
-                    index_type: IndexType::Bool,
-                },
-                IndexSpec {
-                    field: "count".to_owned(),
-                    index_type: IndexType::Int,
-                },
-                IndexSpec {
-                    field: "tag".to_owned(),
-                    index_type: IndexType::Str,
-                },
+                IndexSpec::new("active", IndexType::Bool),
+                IndexSpec::new("count", IndexType::Int),
+                IndexSpec::new("tag", IndexType::Str),
             ],
             semantic_search_enabled: false,
             embedding_fields: vec![],
@@ -885,16 +927,7 @@ mod tests {
             ns_id: None,
             key_type: KeyType::U128,
             attributes: vec![],
-            indices: vec![
-                IndexSpec {
-                    field: "score".to_owned(),
-                    index_type: IndexType::Int,
-                },
-                IndexSpec {
-                    field: "score".to_owned(),
-                    index_type: IndexType::Str,
-                },
-            ],
+            indices: vec![IndexSpec::new("score", IndexType::Int), IndexSpec::new("score", IndexType::Str)],
             semantic_search_enabled: false,
             embedding_fields: vec![],
             vector_index: None,
@@ -938,12 +971,10 @@ mod tests {
             attributes: vec![AttributeDef {
                 name: "status".to_owned(), // same as index field
                 attr_type: AttributeType::Str,
+                list: false,
                 description: None,
             }],
-            indices: vec![IndexSpec {
-                field: "status".to_owned(),
-                index_type: IndexType::Str,
-            }],
+            indices: vec![IndexSpec::new("status", IndexType::Str)],
             semantic_search_enabled: false,
             embedding_fields: vec![],
             vector_index: None,
@@ -957,6 +988,7 @@ mod tests {
         s.apply_amendment(SchemaAmendment::AddAttribute {
             name: "email".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: Some("user email".to_owned()),
         })
         .unwrap();
@@ -971,6 +1003,7 @@ mod tests {
         let result = s.apply_amendment(SchemaAmendment::AddAttribute {
             name: "status".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         });
         assert!(matches!(result, Err(SchemaError::AttributeIsIndexed { .. })));
@@ -982,6 +1015,7 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "email".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         });
         s.apply_amendment(SchemaAmendment::RemoveAttribute { name: "email".to_owned() }).unwrap();
@@ -1002,11 +1036,13 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "score".to_owned(),
             attr_type: AttributeType::Int,
+            list: false,
             description: None,
         });
         s.apply_amendment(SchemaAmendment::UpdateAttribute {
             name: "score".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: Some("updated".to_owned()),
         })
         .unwrap();
@@ -1031,6 +1067,7 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "description".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         });
         s.semantic_search_enabled = true;
@@ -1045,11 +1082,13 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "title".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         });
         s.attributes.push(AttributeDef {
             name: "body".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         });
         s.semantic_search_enabled = true;
@@ -1100,7 +1139,8 @@ mod tests {
         let mut s = valid_schema();
         s.attributes.push(AttributeDef {
             name: "count".to_owned(),
-            attr_type: AttributeType::Int, // Int, not Str
+            attr_type: AttributeType::Int,
+            list: false, // Int, not Str
             description: None,
         });
         s.semantic_search_enabled = true;
@@ -1117,6 +1157,7 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "body".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         });
         s.semantic_search_enabled = true;
@@ -1133,6 +1174,7 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "body".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         });
         s.semantic_search_enabled = false;
@@ -1146,6 +1188,7 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "body".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         });
         s.semantic_search_enabled = true;
@@ -1229,6 +1272,7 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "body".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: None,
         });
         let result = s.apply_amendment(SchemaAmendment::AddEmbeddingAttribute {
@@ -1294,6 +1338,7 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "body".to_owned(),
             attr_type: AttributeType::Str,
+            list: false,
             description: Some("kept".to_owned()),
         });
         s.apply_amendment(SchemaAmendment::EnableVectorIndex {
@@ -1314,6 +1359,7 @@ mod tests {
         s.attributes.push(AttributeDef {
             name: "count".to_owned(),
             attr_type: AttributeType::Int,
+            list: false,
             description: None,
         });
         let result = s.apply_amendment(SchemaAmendment::EnableVectorIndex {
@@ -1385,32 +1431,26 @@ mod tests {
                 AttributeDef {
                     name: "label".to_owned(),
                     attr_type: AttributeType::Str,
+                    list: false,
                     description: None,
                 },
                 AttributeDef {
                     name: "count".to_owned(),
                     attr_type: AttributeType::Int,
+                    list: false,
                     description: None,
                 },
                 AttributeDef {
                     name: "active".to_owned(),
                     attr_type: AttributeType::Bool,
+                    list: false,
                     description: None,
                 },
             ],
             indices: vec![
-                IndexSpec {
-                    field: "status".to_owned(),
-                    index_type: IndexType::Str,
-                },
-                IndexSpec {
-                    field: "score".to_owned(),
-                    index_type: IndexType::Int,
-                },
-                IndexSpec {
-                    field: "flag".to_owned(),
-                    index_type: IndexType::Bool,
-                },
+                IndexSpec::new("status", IndexType::Str),
+                IndexSpec::new("score", IndexType::Int),
+                IndexSpec::new("flag", IndexType::Bool),
             ],
             semantic_search_enabled: false,
             embedding_fields: vec![],
@@ -1542,17 +1582,12 @@ mod tests {
             attributes: vec![AttributeDef {
                 name: "meta.created_by".to_owned(),
                 attr_type: AttributeType::Str,
+                list: false,
                 description: None,
             }],
             indices: vec![
-                IndexSpec {
-                    field: "address.city".to_owned(),
-                    index_type: IndexType::Str,
-                },
-                IndexSpec {
-                    field: "stats.count".to_owned(),
-                    index_type: IndexType::Int,
-                },
+                IndexSpec::new("address.city", IndexType::Str),
+                IndexSpec::new("stats.count", IndexType::Int),
             ],
             semantic_search_enabled: false,
             embedding_fields: vec![],

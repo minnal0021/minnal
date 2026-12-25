@@ -1,7 +1,7 @@
 //! A registered field and the results of working on it: the types shared by the
 //! namespace registry, the store's live indexes and the engine's index upkeep.
 
-use super::value::IndexValueType;
+use super::value::IndexFieldType;
 
 /// Unique identifier for an indexed field within a namespace.
 /// Assigned monotonically; never reused after a field is removed.
@@ -14,11 +14,11 @@ pub struct FieldMeta {
     pub field_id: FieldId,
     /// Human-readable field name (e.g. `"status"`, `"user_id"`).
     pub field_name: String,
-    /// The value type this field was registered with.
+    /// What this field was registered to hold: a value type, or a list of one.
     ///
     /// `activate_field_index` validates that the caller-supplied type matches
     /// this so mismatches are caught at activation time rather than at query time.
-    pub field_type: IndexValueType,
+    pub field_type: IndexFieldType,
     /// Whether this field's index has been dropped.
     ///
     /// A dropped field keeps its entry so a later re-add reuses the same

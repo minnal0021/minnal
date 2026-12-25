@@ -56,9 +56,11 @@ pub type SchemaMap = HashMap<String, FieldId>;
 /// error rather than a per-row condition. The universe is the union of the
 /// bitmaps of exactly the fields named inside the `NOT` (so `NOT (a = 1 AND
 /// b = 2)` is complemented against rows having an `a` **or** a `b` value).
-/// There is currently no `EXISTS(field)` / `MISSING(field)` operator to select
-/// rows by field presence; build one on top if you need "match rows lacking a
-/// field".
+///
+/// `field IS MISSING` selects the rows with no value for a field. It has an answer
+/// for those rows, so a field it is asked about inside a `NOT` adds them to the
+/// universe: `NOT a IS MISSING` is the rows with an `a` value, and
+/// `NOT (NOT a IS MISSING)` is `a IS MISSING` again.
 pub fn parse_and_evaluate<F>(input: &str, schema: &SchemaMap, get_index: &F) -> Result<RoaringBitmap, QueryError>
 where
     F: Fn(FieldId) -> Option<Arc<RwLock<DynFieldIndex>>>,
@@ -126,10 +128,20 @@ where
                     idx_lock.read().for_each_bitmap(|bm| universe.or_inplace(bm));
                 }
             }
+            // `IS MISSING` answers for the rows without the field as well.
+            let mut asked_missing = std::collections::HashSet::new();
+            collect_missing_ids(inner, schema, &mut asked_missing);
+            for field_id in asked_missing {
+                if let Some(idx_lock) = get_index(field_id) {
+                    universe.or_inplace(&idx_lock.read().absent_rows());
+                }
+            }
             Ok(universe.and_not(&inner_bm))
         }
 
         RawExpr::Predicate { field, op, value } => eval_predicate(field, op, value, schema, get_index),
+
+        RawExpr::IsMissing { field } => Ok(resolve_index(field, schema, get_index)?.read().absent_rows()),
     }
 }
 
@@ -152,6 +164,30 @@ where
         }
         RawExpr::Not(inner) => validate(inner, schema, get_index),
         RawExpr::Predicate { field, op, value } => validate_predicate(field, op, value, schema, get_index),
+        RawExpr::IsMissing { field } => resolve_index(field, schema, get_index).map(|_| ()),
+    }
+}
+
+/// The live index of `field`.
+fn resolve_index<F>(field: &str, schema: &SchemaMap, get_index: &F) -> Result<Arc<RwLock<DynFieldIndex>>, QueryError>
+where
+    F: Fn(FieldId) -> Option<Arc<RwLock<DynFieldIndex>>>,
+{
+    let &field_id = schema.get(field).ok_or_else(|| QueryError::UnknownField { name: field.to_string() })?;
+    get_index(field_id).ok_or_else(|| QueryError::InactiveField { field: field.to_string() })
+}
+
+/// The index lookup `op` starts from: on a list field the rows of one value
+/// (`Eq`) or of any of several (`In`), since a document is filed under each of its
+/// values. An operator for the other kind of field is an error.
+fn index_op(is_list: bool, field: &str, op: &Op) -> Result<Op, QueryError> {
+    let (field, op_name) = (field.to_string(), op.to_string());
+    match (is_list, op) {
+        (true, Op::Contains) => Ok(Op::Eq),
+        (true, Op::ContainsAny | Op::ContainsAll) => Ok(Op::In),
+        (true, _) => Err(QueryError::ListField { field, op: op_name }),
+        (false, Op::Contains | Op::ContainsAny | Op::ContainsAll) => Err(QueryError::NotAListField { field, op: op_name }),
+        (false, op) => Ok(op.clone()),
     }
 }
 
@@ -159,9 +195,9 @@ fn validate_predicate<F>(field: &str, op: &Op, raw_value: &RawValue, schema: &Sc
 where
     F: Fn(FieldId) -> Option<Arc<RwLock<DynFieldIndex>>>,
 {
-    let &field_id = schema.get(field).ok_or_else(|| QueryError::UnknownField { name: field.to_string() })?;
-    let idx_lock = get_index(field_id).ok_or_else(|| QueryError::InactiveField { field: field.to_string() })?;
+    let idx_lock = resolve_index(field, schema, get_index)?;
     let idx = idx_lock.read();
+    let op = &index_op(idx.is_list(), field, op)?;
     // Build the typed predicate to surface any type/op error, then discard it —
     // the same builders `eval_dyn` uses, so validation can never drift from it.
     match &idx.inner {
@@ -184,11 +220,24 @@ fn collect_field_ids(expr: &RawExpr, schema: &SchemaMap, out: &mut std::collecti
             collect_field_ids(r, schema, out);
         }
         RawExpr::Not(inner) => collect_field_ids(inner, schema, out),
-        RawExpr::Predicate { field, .. } => {
+        RawExpr::Predicate { field, .. } | RawExpr::IsMissing { field } => {
             if let Some(&id) = schema.get(field.as_str()) {
                 out.insert(id);
             }
         }
+    }
+}
+
+/// Walk `expr` and insert the `FieldId` of every `IS MISSING` leaf into `out`.
+fn collect_missing_ids(expr: &RawExpr, schema: &SchemaMap, out: &mut std::collections::HashSet<FieldId>) {
+    match expr {
+        RawExpr::And(l, r) | RawExpr::Or(l, r) => {
+            collect_missing_ids(l, schema, out);
+            collect_missing_ids(r, schema, out);
+        }
+        RawExpr::Not(inner) => collect_missing_ids(inner, schema, out),
+        RawExpr::Predicate { .. } => {}
+        RawExpr::IsMissing { field } => out.extend(schema.get(field.as_str())),
     }
 }
 
@@ -198,12 +247,20 @@ fn eval_predicate<F>(field: &str, op: &Op, raw_value: &RawValue, schema: &Schema
 where
     F: Fn(FieldId) -> Option<Arc<RwLock<DynFieldIndex>>>,
 {
-    let &field_id = schema.get(field).ok_or_else(|| QueryError::UnknownField { name: field.to_string() })?;
-
-    let idx_lock = get_index(field_id).ok_or_else(|| QueryError::InactiveField { field: field.to_string() })?;
-
+    let idx_lock = resolve_index(field, schema, get_index)?;
     let idx = idx_lock.read();
-    eval_dyn(&idx, field, op, raw_value)
+    let lookup = index_op(idx.is_list(), field, op)?;
+    if let (Op::ContainsAll, RawValue::List(values)) = (op, raw_value) {
+        // The documents filed under every one of the values.
+        let mut values = values.iter();
+        let first = values.next().ok_or(QueryError::EmptyInList)?;
+        let mut rows = eval_dyn(&idx, field, &Op::Eq, first)?;
+        for value in values {
+            rows = rows.and(&eval_dyn(&idx, field, &Op::Eq, value)?);
+        }
+        return Ok(rows);
+    }
+    eval_dyn(&idx, field, &lookup, raw_value)
 }
 
 fn eval_dyn(idx: &DynFieldIndex, field: &str, op: &Op, raw: &RawValue) -> Result<RoaringBitmap, QueryError> {
@@ -340,7 +397,7 @@ fn build_int_pred(op: &Op, v: i64, field: &str) -> Result<Predicate<i64>, QueryE
         Op::Le => Ok(Predicate::Le(v)),
         Op::Gt => Ok(Predicate::Gt(v)),
         Op::Ge => Ok(Predicate::Ge(v)),
-        Op::In => unreachable!("IN is handled before build_int_pred"),
+        Op::In | Op::Contains | Op::ContainsAny | Op::ContainsAll => unreachable!("handled before build_int_pred"),
     }
 }
 
@@ -353,7 +410,7 @@ fn build_str_pred(op: &Op, v: String, field: &str) -> Result<Predicate<String>, 
         Op::Le => Ok(Predicate::Le(v)),
         Op::Gt => Ok(Predicate::Gt(v)),
         Op::Ge => Ok(Predicate::Ge(v)),
-        Op::In => unreachable!("IN is handled before build_str_pred"),
+        Op::In | Op::Contains | Op::ContainsAny | Op::ContainsAll => unreachable!("handled before build_str_pred"),
     }
 }
 

@@ -172,7 +172,7 @@ The SIMD paths are also used for all ordered key lookups and range scans in the 
 
 The KV engine can find a document by its primary key, but answering a question like "which documents have `status = active` and `age >= 18`?" needs a secondary index. Field indexing is built into the engine (the `index` module): fast predicate queries over document fields.
 
-Each indexed field maintains a `FieldIndex` — an ordered map from each field value to a `RoaringBitmap` of the row IDs holding it. Being ordered is what lets a range predicate (`age >= 18`) walk just the values in range. The bitmaps live in memory-mapped files, so the OS page cache handles warm and cold access naturally, and the bitwise `AND`/`OR`/`NOT` operations that combine them are SIMD-accelerated on both x86_64 and Apple Silicon. A query string such as `status = "active" AND age >= 18` is turned into an AST by a small lexer and parser, then evaluated against the live indices. Three value types are supported — `str`, `int`, and `bool`.
+Each indexed field maintains a `FieldIndex` — an ordered map from each field value to a `RoaringBitmap` of the row IDs holding it. Being ordered is what lets a range predicate (`age >= 18`) walk just the values in range. The bitmaps live in memory-mapped files, so the OS page cache handles warm and cold access naturally, and the bitwise `AND`/`OR`/`NOT` operations that combine them are SIMD-accelerated on both x86_64 and Apple Silicon. A query string such as `status = "active" AND age >= 18` is turned into an AST by a small lexer and parser, then evaluated against the live indices. Three value types are supported — `str`, `int`, and `bool` — and a field may hold a list of them (`skills CONTAINS "rust"`); see [`List-Fields-Design.md`](minnal_db/src/field_index/docs/List-Fields-Design.md).
 
 Each field index is updated in memory on every write and checkpointed to disk every couple of seconds, recording the WAL position it reflects. After a crash, the index replays the WAL from that position, so it never has to be rebuilt from scratch.
 
@@ -273,7 +273,7 @@ The engine, field indexing, and vector search are independent capabilities — o
 
 Each document namespace declares:
 - A primary key type (`uuid`, `u64`, `u128`, or `str` of up to 50 bytes)
-- Up to 5 field indices (typed: `str`, `int`, or `bool`)
+- Up to 10 field indices (typed: `str`, `int`, or `bool`, each holding one value or a list of them)
 - Any number of non-indexed attribute declarations
 - Whether semantic search is enabled and which fields to embed
 
@@ -318,7 +318,7 @@ The layered architecture above produces a specific set of capabilities. The tabl
 | **Crash-safe WAL** | All mutations go through a WAL before they reach the memtable. Replay on startup. |
 | **Background GC** | Value-log GC reclaims space from deleted/overwritten entries. Tunable waste threshold. |
 | **SIMD-accelerated prefix scan** | `scan_prefix` merges across all storage layers, using a stored key fingerprint and file-level bounds to skip work before falling back to a SIMD-accelerated byte comparison. See [Prefix scan with SIMD acceleration](#prefix-scan-with-simd-acceleration) above. |
-| **RoaringBitmap field indices** | Compressed, SIMD-accelerated bitmap indices for `str`, `int`, and `bool` predicates. |
+| **RoaringBitmap field indices** | Compressed, SIMD-accelerated bitmap indices for `str`, `int`, and `bool` fields and lists of them. |
 | **Restartable index builds** | Checkpoint files track progress; interrupted builds resume automatically on startup. |
 | **IVF + RaBitQ two-pass vector search** | Sparse first pass scans compact chunk embeddings (1 bit per dimension by default, 32× compression vs f32; 2 or 4 bits per store) over the nearest IVF postings for fast candidate selection; dense second pass re-ranks using multi-bit whole-doc embeddings (4× compression) for high-precision scoring. |
 | **Async vector indexing** | Document writes enqueue a pending embedding job and return immediately. A background worker (round-robin across namespaces, bounded concurrency) drains the queue and retries on failure. Configurable retry budget and concurrency under `[vector_index]`. |

@@ -52,8 +52,8 @@ use std::path::Path;
 
 use crate::field_index::RoaringBitmap;
 use crate::field_index::blob_store::{BlobLayout, BlobStore};
-use crate::field_index::typed_index::{FieldIndex, SpillStage};
-use crate::field_index::value::{IndexValue, IndexValueType};
+use crate::field_index::typed_index::{FieldIndex, Reserved, SpillStage};
+use crate::field_index::value::{IndexFieldType, IndexValue, IndexValueType};
 
 // ── DynFieldIndex ──────────────────────────────────────────────────────────
 
@@ -83,22 +83,23 @@ pub(crate) enum DynFieldIndexInner {
 }
 
 /// One row's change to a field, for
-/// [`DynFieldIndex::apply_without_spill`]. Each variant is the method of the
-/// same name without its spill.
+/// [`DynFieldIndex::apply_without_spill`]. A value of `None` is an absent field:
+/// the row is then under the *absent* entry instead of a value's.
 #[derive(Debug, Clone, Copy)]
 pub enum RowChange<'a> {
-    /// Move the row from `old`'s bucket to `new`'s ([`DynFieldIndex::update`]).
+    /// Move the row from `old`'s entries to `new`'s ([`DynFieldIndex::update`]).
+    /// Entries in both are left alone.
     Update {
         old: Option<&'a IndexValue>,
         new: Option<&'a IndexValue>,
     },
-    /// Make `value` the row's only value ([`DynFieldIndex::set`]).
-    Set(&'a IndexValue),
-    /// Add the row under `value`, for a row in no bucket ([`DynFieldIndex::insert`]).
-    Insert(&'a IndexValue),
-    /// Take the row out of `value`'s bucket ([`DynFieldIndex::remove`]).
-    Remove(&'a IndexValue),
-    /// Take the row out of every bucket ([`DynFieldIndex::remove_all_for_row`]).
+    /// Make this the row's only value ([`DynFieldIndex::set`]).
+    Set(Option<&'a IndexValue>),
+    /// Add the row under this value, for a row in no entry ([`DynFieldIndex::insert`]).
+    Insert(Option<&'a IndexValue>),
+    /// Take the row out of this value's entries ([`DynFieldIndex::remove`]).
+    Remove(Option<&'a IndexValue>),
+    /// Take the row out of every entry ([`DynFieldIndex::remove_all_for_row`]).
     RemoveAll,
 }
 
@@ -116,6 +117,8 @@ pub enum RowChange<'a> {
 /// and flush changes with `flush`.
 pub struct DynFieldIndex {
     pub(crate) inner: DynFieldIndexInner,
+    /// Whether the field holds a list of values.
+    list: bool,
     /// Mmap-backed keymap store: `slot_id → serialised V`.
     /// `None` for anonymous (in-memory) indexes.
     keymap_store: Option<BlobStore>,
@@ -145,18 +148,20 @@ pub struct DynSpillStage {
 
 impl DynFieldIndex {
     /// Create an empty, anonymous (in-memory) index of the given type.
-    pub fn new(value_type: IndexValueType) -> Self {
-        let inner = match value_type {
+    pub fn new(field_type: impl Into<IndexFieldType>) -> Self {
+        let field_type = field_type.into();
+        let inner = match field_type.value {
             IndexValueType::Bool => DynFieldIndexInner::Bool(FieldIndex::new()),
             IndexValueType::Int => DynFieldIndexInner::Int(FieldIndex::new()),
             IndexValueType::Str => DynFieldIndexInner::Str(FieldIndex::new()),
         };
-        Self::with_parts(inner, None)
+        Self::with_parts(inner, field_type.list, None)
     }
 
-    fn with_parts(inner: DynFieldIndexInner, keymap_store: Option<BlobStore>) -> Self {
+    fn with_parts(inner: DynFieldIndexInner, list: bool, keymap_store: Option<BlobStore>) -> Self {
         Self {
             inner,
+            list,
             keymap_store,
             keymap_pending: Vec::new(),
             keymap_free_next: Vec::new(),
@@ -170,7 +175,8 @@ impl DynFieldIndex {
     /// The keymap is persisted in a `keymap/` subdirectory as an mmap-backed
     /// `BlobStore`.  On open the entries are iterated to rebuild the
     /// in-memory `BTreeMap` ordering.
-    pub fn open(value_type: IndexValueType, dir: &Path) -> std::io::Result<Self> {
+    pub fn open(field_type: impl Into<IndexFieldType>, dir: &Path) -> std::io::Result<Self> {
+        let IndexFieldType { value: value_type, list } = field_type.into();
         let bitmaps = if BlobStore::exists(dir) {
             BlobStore::open_with(dir, BlobLayout::Directory)?
         } else {
@@ -222,7 +228,7 @@ impl DynFieldIndex {
             (inner, ks)
         };
 
-        let mut idx = Self::with_parts(inner, Some(keymap_store));
+        let mut idx = Self::with_parts(inner, list, Some(keymap_store));
         idx.reconcile_at_open();
         Ok(idx)
     }
@@ -245,7 +251,8 @@ impl DynFieldIndex {
     fn reconcile_at_open(&mut self) {
         fn reconcile<V: Ord + Clone>(fi: &mut FieldIndex<V>, ks: &mut BlobStore) -> usize {
             let damaged = fi.damaged_at_open() + ks.damaged_at_open();
-            let stored: std::collections::HashSet<u128> = fi.bitmaps_mut().keys().into_iter().collect();
+            // The reserved entries have no value to agree with.
+            let stored: std::collections::HashSet<u128> = fi.bitmaps_mut().keys().into_iter().filter(|s| !Reserved::holds(*s)).collect();
             let mapped: std::collections::HashSet<u128> = fi.slots().collect();
             let max_stored = stored.iter().copied().max();
             for (value, slot) in fi.mapped_values() {
@@ -542,6 +549,49 @@ impl DynFieldIndex {
         }
     }
 
+    /// Whether the field holds a list of values.
+    pub fn is_list(&self) -> bool {
+        self.list
+    }
+
+    /// Whether no row is indexed, under a value or as absent.
+    pub fn is_empty(&self) -> bool {
+        match &self.inner {
+            DynFieldIndexInner::Bool(fi) => fi.is_empty(),
+            DynFieldIndexInner::Int(fi) => fi.is_empty(),
+            DynFieldIndexInner::Str(fi) => fi.is_empty(),
+        }
+    }
+
+    /// The rows whose documents have no value for the field.
+    pub fn absent_rows(&self) -> RoaringBitmap {
+        self.reserved_rows(Reserved::Absent)
+    }
+
+    fn reserved_rows(&self, entry: Reserved) -> RoaringBitmap {
+        match &self.inner {
+            DynFieldIndexInner::Bool(fi) => fi.reserved_rows(entry),
+            DynFieldIndexInner::Int(fi) => fi.reserved_rows(entry),
+            DynFieldIndexInner::Str(fi) => fi.reserved_rows(entry),
+        }
+    }
+
+    fn insert_reserved(&mut self, entry: Reserved, row_ids: &[u128]) {
+        match &mut self.inner {
+            DynFieldIndexInner::Bool(fi) => fi.insert_reserved(entry, row_ids),
+            DynFieldIndexInner::Int(fi) => fi.insert_reserved(entry, row_ids),
+            DynFieldIndexInner::Str(fi) => fi.insert_reserved(entry, row_ids),
+        }
+    }
+
+    fn remove_reserved(&mut self, entry: Reserved, row_id: u128) {
+        match &mut self.inner {
+            DynFieldIndexInner::Bool(fi) => fi.remove_reserved(entry, row_id),
+            DynFieldIndexInner::Int(fi) => fi.remove_reserved(entry, row_id),
+            DynFieldIndexInner::Str(fi) => fi.remove_reserved(entry, row_id),
+        }
+    }
+
     /// Returns the current number of distinct indexed values.
     pub fn distinct_count(&self) -> usize {
         match &self.inner {
@@ -563,7 +613,9 @@ impl DynFieldIndex {
         }
     }
 
-    /// Record that `row_id` has `value` for this field.
+    /// Record that `row_id` has `value` for this field: under each element of a
+    /// list, or the *empty* entry for an empty one. A list field takes only
+    /// [`IndexValue::List`]s, a single-value field only scalars.
     ///
     /// If this is the first row for `value`, its new slot's keymap entry is
     /// queued and written by the next [`spill`](Self::spill), with the bitmaps.
@@ -588,15 +640,56 @@ impl DynFieldIndex {
     /// Same type-mismatch and size errors as [`insert`](Self::insert). An empty
     /// `row_ids` is a no-op.
     pub fn insert_many(&mut self, value: &IndexValue, row_ids: &[u128]) -> Result<(), String> {
-        let result = self.insert_many_unspilled(value, row_ids);
+        self.insert_rows(Some(value), row_ids)
+    }
+
+    /// [`insert_many`](Self::insert_many), or for `None` record that the rows'
+    /// documents have no value for this field.
+    pub fn insert_rows(&mut self, value: Option<&IndexValue>, row_ids: &[u128]) -> Result<(), String> {
+        let result = self.insert_rows_unspilled(value, row_ids);
         if result.is_ok() {
             self.spill_if_over_budget();
         }
         result
     }
 
-    fn insert_many_unspilled(&mut self, value: &IndexValue, row_ids: &[u128]) -> Result<(), String> {
-        check_value_size(value, u32::MAX as usize)?;
+    fn insert_rows_unspilled(&mut self, value: Option<&IndexValue>, row_ids: &[u128]) -> Result<(), String> {
+        let Some(value) = value else {
+            self.insert_reserved(Reserved::Absent, row_ids);
+            return Ok(());
+        };
+        self.check_value(value)?;
+        if value.scalars().is_empty() {
+            self.insert_reserved(Reserved::Empty, row_ids);
+        }
+        for scalar in value.scalars() {
+            self.insert_scalar(scalar, row_ids)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this field can hold `value`, checked whole before any of a
+    /// list's elements is indexed, so a refused list leaves nothing behind.
+    fn check_value(&self, value: &IndexValue) -> Result<(), String> {
+        let is_list = matches!(value, IndexValue::List(_));
+        let fits = |v: &IndexValue| {
+            matches!(
+                (self.value_type(), v),
+                (IndexValueType::Bool, IndexValue::Bool(_)) | (IndexValueType::Int, IndexValue::Int(_)) | (IndexValueType::Str, IndexValue::Str(_))
+            )
+        };
+        if is_list != self.list || !value.scalars().iter().all(fits) {
+            let holds = IndexFieldType {
+                value: self.value_type(),
+                list: self.list,
+            };
+            return Err(format!("type mismatch: index holds {holds} values but received {value:?}"));
+        }
+        value.scalars().iter().try_for_each(|v| check_value_size(v, u32::MAX as usize))
+    }
+
+    /// Add rows under one scalar that [`check_value`](Self::check_value) passed.
+    fn insert_scalar(&mut self, value: &IndexValue, row_ids: &[u128]) -> Result<(), String> {
         if row_ids.is_empty() {
             return Ok(());
         }
@@ -649,21 +742,15 @@ impl DynFieldIndex {
                 if old == new {
                     return Ok(());
                 }
-                if let Some(o) = old {
-                    self.remove_inner(o, row_id);
-                }
-                match new {
-                    Some(n) => self.insert_many_unspilled(n, rows),
-                    None => Ok(()),
-                }
+                self.move_row(old, new, row_id)
             }
             RowChange::Set(value) => {
                 self.remove_all_for_rows_unspilled(rows);
-                self.insert_many_unspilled(value, rows)
+                self.insert_rows_unspilled(value, rows)
             }
-            RowChange::Insert(value) => self.insert_many_unspilled(value, rows),
+            RowChange::Insert(value) => self.insert_rows_unspilled(value, rows),
             RowChange::Remove(value) => {
-                self.remove_inner(value, row_id);
+                self.remove_value(value, row_id);
                 Ok(())
             }
             RowChange::RemoveAll => {
@@ -671,6 +758,36 @@ impl DynFieldIndex {
                 Ok(())
             }
         }
+    }
+
+    /// Take the row out of `old`'s entries and put it under `new`'s, leaving
+    /// alone the values both lists hold.
+    fn move_row(&mut self, old: Option<&IndexValue>, new: Option<&IndexValue>, row_id: u128) -> Result<(), String> {
+        let (Some(IndexValue::List(old_values)), Some(IndexValue::List(new_values))) = (old, new) else {
+            self.remove_value(old, row_id);
+            return self.insert_rows_unspilled(new, &[row_id]);
+        };
+        if old_values.is_empty() || new_values.is_empty() || self.check_value(&IndexValue::List(new_values.clone())).is_err() {
+            self.remove_value(old, row_id);
+            return self.insert_rows_unspilled(new, &[row_id]);
+        }
+        for gone in old_values.iter().filter(|v| !new_values.contains(v)) {
+            self.remove_inner(gone, row_id);
+        }
+        for added in new_values.iter().filter(|v| !old_values.contains(v)) {
+            self.insert_scalar(added, &[row_id])?;
+        }
+        Ok(())
+    }
+
+    /// Take the row out of every entry `value` puts it under.
+    fn remove_value(&mut self, value: Option<&IndexValue>, row_id: u128) -> bool {
+        match value {
+            None => self.remove_reserved(Reserved::Absent, row_id),
+            Some(IndexValue::List(values)) if values.is_empty() => self.remove_reserved(Reserved::Empty, row_id),
+            Some(value) => return value.scalars().iter().fold(true, |ok, v| self.remove_inner(v, row_id) & ok),
+        }
+        true
     }
 
     /// Whether the shared overlay budget is over its hard limit, so the next
@@ -700,7 +817,7 @@ impl DynFieldIndex {
     /// [`remove_all_for_row`](Self::remove_all_for_row) followed by
     /// [`insert`](Self::insert), so the row ends up under exactly one value and
     /// the caller cannot forget the clear step that a bare `insert` requires.
-    /// For genuinely multi-valued fields call [`insert`](Self::insert) directly.
+    /// For a list field `value` is the whole new list.
     ///
     /// # Errors
     /// Returns the same type-mismatch error as [`insert`](Self::insert). The row
@@ -720,9 +837,10 @@ impl DynFieldIndex {
     /// painful for high-cardinality fields). The document layer already has the
     /// old document, so it can supply `old` and avoid the scan.
     ///
-    /// Cases: `old == new` is a no-op (value unchanged); `old = Some, new = None`
-    /// removes the row (field gone); `old = None, new = Some` is a plain insert
-    /// (first time / fresh row); `old = None, new = None` is a no-op. Use this
+    /// Cases: `old == new` is a no-op (value unchanged); `None` is an absent
+    /// field, so `new = None` moves the row to the *absent* entry and
+    /// `old = None` takes it out of there (harmless for a row not in it). Between
+    /// two lists only the values that differ are touched. Use this
     /// only when `old` is **known correct** — if it is stale the row would be
     /// left in its real old bucket; callers that can't be sure should fall back
     /// to [`set`](Self::set) / [`remove_all_for_row`](Self::remove_all_for_row).
@@ -734,13 +852,9 @@ impl DynFieldIndex {
         if old == new {
             return Ok(());
         }
-        if let Some(o) = old {
-            self.remove(o, row_id);
-        }
-        match new {
-            Some(n) => self.insert(n, row_id),
-            None => Ok(()),
-        }
+        let result = self.move_row(old, new, row_id);
+        self.spill_if_over_budget();
+        result
     }
 
     /// Remove `row_id` from the bucket for `value`.
@@ -750,7 +864,7 @@ impl DynFieldIndex {
     ///
     /// Returns `false` on type mismatch.
     pub fn remove(&mut self, value: &IndexValue, row_id: u128) -> bool {
-        let removed = self.remove_inner(value, row_id);
+        let removed = self.remove_value(Some(value), row_id);
         self.spill_if_over_budget();
         removed
     }
@@ -799,8 +913,13 @@ impl DynFieldIndex {
         };
     }
 
-    /// Call `f` for every bitmap across all value buckets.
+    /// Call `f` with bitmaps that together hold every row whose document has a
+    /// value for the field, an empty list included: all of them but the absent
+    /// ones ([`absent_rows`](Self::absent_rows)).
     pub fn for_each_bitmap(&self, mut f: impl FnMut(&RoaringBitmap)) {
+        if self.list {
+            f(&self.reserved_rows(Reserved::Empty));
+        }
         match &self.inner {
             DynFieldIndexInner::Bool(fi) => {
                 for (_, bm) in fi.iter() {
@@ -836,6 +955,7 @@ fn value_blob_len(value: &IndexValue) -> usize {
         IndexValue::Bool(_) => 1,
         IndexValue::Int(_) => 8,
         IndexValue::Str(s) => s.len(),
+        IndexValue::List(values) => values.iter().map(value_blob_len).sum(),
     }
 }
 
@@ -911,6 +1031,8 @@ fn rebuild_ordering_str(store: &BlobStore) -> (BTreeMap<String, u128>, u128) {
 
 // ── tests ──────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

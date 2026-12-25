@@ -8,8 +8,12 @@ impl AsyncDb {
     // ── Index ──────────────────────────────────────────────────────────
 
     /// Register an indexed field for a namespace and return its `FieldId`.
-    pub fn register_index_field(&self, namespace_id: NamespaceId, field_name: &str, value_type: IndexValueType) -> Result<FieldId> {
-        self.inner.inner.register_index_field(namespace_id, field_name, value_type)
+    ///
+    /// `field_type` is the type of the field's value
+    /// ([`IndexValueType`](crate::IndexValueType)), or
+    /// [`IndexFieldType::list_of`] that type for a field holding a list.
+    pub fn register_index_field(&self, namespace_id: NamespaceId, field_name: &str, field_type: impl Into<IndexFieldType>) -> Result<FieldId> {
+        self.inner.inner.register_index_field(namespace_id, field_name, field_type)
     }
 
     /// Activate a registered field index, loading its snapshot and replaying
@@ -21,11 +25,12 @@ impl AsyncDb {
         &self,
         namespace_id: NamespaceId,
         field_id: FieldId,
-        value_type: IndexValueType,
+        field_type: impl Into<IndexFieldType>,
         extractor: ExtractorFn,
     ) -> Result<()> {
+        let field_type = field_type.into();
         let db = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || db.inner.activate_field_index(namespace_id, field_id, value_type, extractor))
+        tokio::task::spawn_blocking(move || db.inner.activate_field_index(namespace_id, field_id, field_type, extractor))
             .await
             .map_err(|e| KVError::Io(std::io::Error::other(e)))?
     }
@@ -37,11 +42,12 @@ impl AsyncDb {
         &self,
         namespace_id: NamespaceId,
         field_id: FieldId,
-        value_type: IndexValueType,
+        field_type: impl Into<IndexFieldType>,
         extractor: ExtractorFn,
     ) -> Result<()> {
+        let field_type = field_type.into();
         let db = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || db.inner.activate_field_index_for_build(namespace_id, field_id, value_type, extractor))
+        tokio::task::spawn_blocking(move || db.inner.activate_field_index_for_build(namespace_id, field_id, field_type, extractor))
             .await
             .map_err(|e| KVError::Io(std::io::Error::other(e)))?
     }

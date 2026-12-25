@@ -75,6 +75,7 @@ impl IntoResponse for AppError {
             | DocStoreError::Schema(SchemaError::StoreNameTooLong { .. })
             | DocStoreError::Schema(SchemaError::DocNotObject)
             | DocStoreError::Schema(SchemaError::FieldTypeMismatch { .. })
+            | DocStoreError::Schema(SchemaError::ListTooLong { .. })
             | DocStoreError::Schema(SchemaError::ReservedNamespace { .. })
             | DocStoreError::Schema(SchemaError::TooManyIndices { .. })
             | DocStoreError::Schema(SchemaError::EmptyFieldName { .. })

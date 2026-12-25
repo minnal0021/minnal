@@ -128,13 +128,7 @@ async fn test_create_and_list() {
     let db_dir = TempDir::new().unwrap();
     let store = open_fresh(db_dir.path()).await;
 
-    let schema = make_schema(
-        "users",
-        vec![IndexSpec {
-            field: "active".to_owned(),
-            index_type: IndexType::Bool,
-        }],
-    );
+    let schema = make_schema("users", vec![IndexSpec::new("active", IndexType::Bool)]);
     store.create(schema).await.unwrap();
 
     let list = store.list().unwrap();
@@ -195,6 +189,7 @@ async fn concurrent_amendments_to_one_store_all_land() {
                     SchemaAmendment::AddAttribute {
                         name: format!("a{i}"),
                         attr_type: AttributeType::Str,
+                        list: false,
                         description: None,
                     },
                 )
@@ -243,16 +238,14 @@ async fn the_cache_matches_storage_after_every_schema_change() {
             SchemaAmendment::AddAttribute {
                 name: "status".to_owned(),
                 attr_type: AttributeType::Str,
+                list: false,
                 description: None,
             },
         )
         .await
         .unwrap();
     check(&store, "amend").await;
-    let spec = IndexSpec {
-        field: "level".to_owned(),
-        index_type: IndexType::Int,
-    };
+    let spec = IndexSpec::new("level", IndexType::Int);
     store.add_index("docs", spec).await.unwrap();
     check(&store, "add_index").await;
     store.drop_index("docs", "level").await.unwrap();
@@ -299,10 +292,7 @@ async fn test_drop_store_removes_schema() {
 /// field indexes.
 #[tokio::test]
 async fn an_interrupted_drop_is_finished_by_a_retry_or_the_next_open() {
-    let index = || IndexSpec {
-        field: "active".to_owned(),
-        index_type: IndexType::Bool,
-    };
+    let index = || IndexSpec::new("active", IndexType::Bool);
     for retry in [true, false] {
         let db_dir = TempDir::new().unwrap();
         {
@@ -359,6 +349,7 @@ async fn test_drop_store_clears_its_embed_queue() {
     schema.attributes = vec![crate::doc_store::schema::AttributeDef {
         name: "title".to_owned(),
         attr_type: AttributeType::Str,
+        list: false,
         description: None,
     }];
     schema.semantic_search_enabled = true;

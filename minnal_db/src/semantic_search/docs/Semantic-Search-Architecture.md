@@ -616,7 +616,7 @@ This section follows the path in order: the write (*Write path*), why its two wr
 
 ### Write path
 
-1. `put` / `kv_put` takes the document's embedding text and queues a `(namespace, doc_id, text)` entry in the `system_pending_vec_index` namespace (durable, WAL-backed), then writes the document. It returns without calling the embedding service.
+1. `put` / `kv_put` takes the document's embedding text and queues a `(namespace, doc_id, text)` entry in the `system_pending_vec_index` namespace (durable, WAL-backed), then writes the document. It returns without calling the embedding service. If nothing is queued for the document and its vectors were made from this very text (the meta keeps the text's hash), nothing is queued: a write that changes only other fields costs no embedding.
 2. The background worker, `VecIndexWorker`, drains the queue (*Background worker*, below).
 
 The two writes are separate, not one transaction, so their order matters. The next subsection explains why the queue entry always comes first.
@@ -693,7 +693,7 @@ The queue is keyed by `(namespace, doc_id)`, so each document has at most one en
 
 | Trigger | Endpoint / call | Effect on an exhausted entry |
 |---|---|---|
-| A fresh write to the same document | `put` / `kv_put` → `enqueue_embed` | Overwrites the key → `retry_count = 0` |
+| A fresh write to the same document | `put` / `kv_put` → `enqueue_embed_if_changed` (skips only when nothing is queued) | Overwrites the key → `retry_count = 0` |
 | Re-index one entry | `POST /admin/indices/{ns}/vector/queue/{doc_id}/retry` | Resets that entry → `retry_count = 0`, atomically, keeping its kind and text |
 | Re-index all failed | `POST /admin/indices/{ns}/vector/reindex-failed` | Resets every exhausted entry in `{ns}` → `retry_count = 0`, the same way |
 | Full re-index | `POST /admin/indices/{ns}/vector/reindex-all` | **Deletes** existing exhausted entries, then re-enqueues every document at `retry_count = 0` |

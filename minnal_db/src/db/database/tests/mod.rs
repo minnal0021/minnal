@@ -28,6 +28,7 @@ mod field_index;
 mod field_index_worker;
 mod gc_cost;
 mod in_flight;
+mod list_fields;
 mod merge;
 mod namespaces;
 mod no_wal;

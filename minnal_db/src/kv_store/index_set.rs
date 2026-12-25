@@ -59,7 +59,8 @@ pub(crate) trait IndexApplyWake: Send + Sync {
 
 /// Caller-provided closure that extracts an indexed value from raw document
 /// bytes, or returns `None` if the field is absent or the bytes cannot be
-/// parsed.
+/// parsed: the document is then one `IS MISSING` finds. A list field's extractor
+/// returns the whole list ([`IndexValue::list`]), empty if the list is.
 ///
 /// The closure must be `Send + Sync` so it can be called from any thread that
 /// holds a `KVStore`.

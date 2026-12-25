@@ -5,10 +5,7 @@ use crate::doc_store::tests::test_support::*;
 use crate::doc_store::*;
 
 fn index() -> IndexSpec {
-    IndexSpec {
-        field: "active".to_owned(),
-        index_type: IndexType::Bool,
-    }
+    IndexSpec::new("active", IndexType::Bool)
 }
 
 /// A store whose record is `Creating` (a crash before its setup finished) is

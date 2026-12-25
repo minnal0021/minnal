@@ -37,6 +37,7 @@ fn semantic_schema(namespace: &str, vector_index: Option<VectorIndexSpec>) -> Do
     s.attributes = vec![crate::doc_store::schema::AttributeDef {
         name: "text".into(),
         attr_type: AttributeType::Str,
+        list: false,
         description: None,
     }];
     s.semantic_search_enabled = true;

@@ -301,8 +301,8 @@ async fn main() -> Result<(), KVError> {
     // Queries read what the worker has applied: wait for it, to read your writes.
     db.sync_field_indexes().await?;
 
-    // 4. Query with the predicate DSL (=, !=, <, <=, >, >=, IN, AND, OR, NOT),
-    //    a page of matching keys at a time.
+    // 4. Query with the predicate DSL (=, !=, <, <=, >, >=, IN, IS MISSING, AND,
+    //    OR, NOT; CONTAINS, CONTAINS ANY and CONTAINS ALL on list fields), a page of matching keys at a time.
     let predicate = r#"status = "active" AND age > 20"#;
     const PAGE: usize = 100;
     let mut offset = 0;
@@ -327,6 +327,11 @@ async fn main() -> Result<(), KVError> {
     Ok(())
 }
 ```
+
+A field can also hold several values. Register and activate it with
+`IndexFieldType::list_of(IndexValueType::Str)`, have its extractor return
+`IndexValue::list(values)`, and query it with `CONTAINS`. An extractor that
+returns `None` marks the field as absent, which `IS MISSING` finds.
 
 A few things are worth knowing before you build on this:
 
@@ -376,8 +381,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         key_type: KeyType::U64,
         attributes: vec![],
         indices: vec![
-            IndexSpec { field: "status".into(), index_type: IndexType::Str },
-            IndexSpec { field: "age".into(), index_type: IndexType::Int },
+            IndexSpec::new("status", IndexType::Str),
+            IndexSpec::new("age", IndexType::Int),
         ],
         semantic_search_enabled: false,
         embedding_fields: vec![],
@@ -443,7 +448,7 @@ let schema = DocStoreSchema {
     ns_id: None,
     key_type: KeyType::Str,
     attributes: vec![],
-    indices: vec![IndexSpec { field: "status".into(), index_type: IndexType::Str }],
+    indices: vec![IndexSpec::new("status", IndexType::Str)],
     semantic_search_enabled: false,
     embedding_fields: vec![],
     vector_index: None,
@@ -555,7 +560,7 @@ let schema = DocStoreSchema {
     store_type: StoreType::Doc,
     ns_id: None,
     key_type: KeyType::U64,
-    attributes: vec![AttributeDef { name: "body".into(), attr_type: AttributeType::Str, description: None }],
+    attributes: vec![AttributeDef { name: "body".into(), attr_type: AttributeType::Str, list: false, description: None }],
     indices: vec![],
     semantic_search_enabled: true,
     embedding_fields: vec!["body".into()],

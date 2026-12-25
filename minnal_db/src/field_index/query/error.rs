@@ -26,6 +26,16 @@ pub enum QueryError {
     #[error("operator '{op}' is not supported for {ty} fields")]
     UnsupportedOp { op: String, ty: &'static str },
 
+    /// A single-value operator on a list field. Refused, since its answer would
+    /// be wrong: the index finds `!=` by joining the documents of every *other*
+    /// value, which holds documents that have this value too.
+    #[error("operator '{op}' is not supported on list field '{field}'; use CONTAINS, CONTAINS ANY or CONTAINS ALL")]
+    ListField { field: String, op: String },
+
+    /// A `CONTAINS` operator on a field that holds one value.
+    #[error("operator '{op}' is only for list fields, and '{field}' holds a single value; use =, != or IN")]
+    NotAListField { field: String, op: String },
+
     /// IN list is syntactically present but empty.
     #[error("IN value list must not be empty")]
     EmptyInList,

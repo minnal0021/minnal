@@ -23,7 +23,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::NamespaceId;
 use crate::error::{KVError, Result};
-use crate::field_index::{FieldId, FieldMeta, IndexValueType};
+use crate::field_index::{FieldId, FieldMeta, IndexFieldType, IndexValueType};
 
 /// The catalog namespace's name. Its data directory is `ns_system_catalog`.
 pub const CATALOG_NAMESPACE: &str = "system_catalog";
@@ -77,25 +77,34 @@ struct TtlRecord {
 #[derive(Archive, RkyvSerialize, RkyvDeserialize)]
 struct FieldRecord {
     field_id: u64,
+    /// The field's type ([`field_type_tag`]).
     value_type: u8,
     dropped: bool,
 }
 
-fn value_type_tag(t: IndexValueType) -> u8 {
-    match t {
+/// Set in a field record's type tag when the field holds a list of the type.
+const LIST_TAG: u8 = 0x80;
+
+fn field_type_tag(t: IndexFieldType) -> u8 {
+    let value = match t.value {
         IndexValueType::Bool => 0,
         IndexValueType::Int => 1,
         IndexValueType::Str => 2,
-    }
+    };
+    if t.list { value | LIST_TAG } else { value }
 }
 
-fn value_type_of(tag: u8) -> Option<IndexValueType> {
-    match tag {
-        0 => Some(IndexValueType::Bool),
-        1 => Some(IndexValueType::Int),
-        2 => Some(IndexValueType::Str),
-        _ => None,
-    }
+fn field_type_of(tag: u8) -> Option<IndexFieldType> {
+    let value = match tag & !LIST_TAG {
+        0 => IndexValueType::Bool,
+        1 => IndexValueType::Int,
+        2 => IndexValueType::Str,
+        _ => return None,
+    };
+    Some(IndexFieldType {
+        value,
+        list: tag & LIST_TAG != 0,
+    })
 }
 
 /// A record value: its version byte, then its rkyv payload.
@@ -160,7 +169,7 @@ pub(crate) fn field_key(ns_id: NamespaceId, field_name: &str) -> Vec<u8> {
 pub(crate) fn field_write(ns_id: NamespaceId, meta: &FieldMeta) -> CatalogWrite {
     let record = FieldRecord {
         field_id: meta.field_id,
-        value_type: value_type_tag(meta.field_type),
+        value_type: field_type_tag(meta.field_type),
         dropped: meta.dropped,
     };
     CatalogWrite::Put {
@@ -198,7 +207,7 @@ pub(crate) fn decode(key: &[u8], value: &[u8]) -> Result<CatalogEntry> {
         let ns_id = NamespaceId::from_bytes(rest[..n].try_into().unwrap());
         let field_name = std::str::from_utf8(&rest[n + 1..]).map_err(|e| corrupt(key, e))?.to_owned();
         let record = rkyv::from_bytes::<FieldRecord, rkyv::rancor::Error>(payload(key, value)?).map_err(|e| corrupt(key, e))?;
-        let field_type = value_type_of(record.value_type).ok_or_else(|| corrupt(key, format!("value type {}", record.value_type)))?;
+        let field_type = field_type_of(record.value_type).ok_or_else(|| corrupt(key, format!("value type {}", record.value_type)))?;
         return Ok(CatalogEntry::Field {
             ns_id,
             meta: FieldMeta {
@@ -236,19 +245,21 @@ mod tests {
                 ttl
             }
         );
-        let meta = FieldMeta {
-            field_id: 1030,
-            field_name: "status".into(),
-            field_type: IndexValueType::Str,
-            dropped: true,
-        };
-        assert_eq!(
-            decoded(field_write(NamespaceId::from_u64(1024), &meta)),
-            CatalogEntry::Field {
-                ns_id: NamespaceId::from_u64(1024),
-                meta
-            }
-        );
+        for field_type in [IndexValueType::Str.into(), IndexFieldType::list_of(IndexValueType::Int)] {
+            let meta = FieldMeta {
+                field_id: 1030,
+                field_name: "status".into(),
+                field_type,
+                dropped: true,
+            };
+            assert_eq!(
+                decoded(field_write(NamespaceId::from_u64(1024), &meta)),
+                CatalogEntry::Field {
+                    ns_id: NamespaceId::from_u64(1024),
+                    meta
+                }
+            );
+        }
     }
 
     #[test]

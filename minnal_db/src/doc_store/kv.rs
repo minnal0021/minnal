@@ -48,7 +48,9 @@ impl DocStore {
             let _writing = if self.notify.is_some() && schema.is_semantic_search_enabled() {
                 let writing = self.begin_vector_write(namespace, &key_bytes);
                 match value.as_str() {
-                    Some(text) if !text.is_empty() => vector_kv::enqueue_embed(&self.db, namespace, &key_bytes, text).await?,
+                    Some(text) if !text.is_empty() => vector_kv::enqueue_embed_if_changed(&self.db, namespace, &key_bytes, text)
+                        .await
+                        .map(|_| ())?,
                     // No embedding text any more: drop the vectors, and any pending
                     // embed, of the older value.
                     _ => self.clear_doc_vectors_if_any(namespace, &key_bytes).await?,

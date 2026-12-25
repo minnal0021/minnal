@@ -149,6 +149,34 @@ struct StagedDir {
     containers: Vec<(u128, u64)>,
 }
 
+/// An entry every field has besides its values' entries. Each is a bitmap in the
+/// same store under a fixed slot no value can be given (value slots count up
+/// from 0), and has no keymap entry, so no value can be confused with it. See
+/// `docs/List-Fields-Design.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reserved {
+    /// Documents that have no value for the field.
+    Absent,
+    /// Documents whose list is empty (list fields only).
+    Empty,
+}
+
+impl Reserved {
+    const ALL: [Self; 2] = [Self::Absent, Self::Empty];
+
+    fn slot(self) -> u128 {
+        match self {
+            Self::Absent => u128::MAX,
+            Self::Empty => u128::MAX - 1,
+        }
+    }
+
+    /// Whether `slot` is a reserved entry's.
+    pub(crate) fn holds(slot: u128) -> bool {
+        Self::ALL.iter().any(|r| r.slot() == slot)
+    }
+}
+
 impl<V: Ord + Clone> FieldIndex<V> {
     /// Create an empty index backed by an anonymous (transient) mmap.
     pub fn new() -> Self {
@@ -513,9 +541,34 @@ impl<V: Ord + Clone> FieldIndex<V> {
             return;
         }
         let slot_id = self.slot_for_insert(value);
+        self.insert_in_slot(slot_id, row_ids);
+    }
+
+    fn insert_in_slot(&mut self, slot_id: u128, row_ids: &[u128]) {
         for (high, lows) in group_rows(row_ids) {
             self.modify_container(slot_id, high, true, |c| lows.iter().fold(false, |ch, &low| c.insert(low) | ch));
         }
+    }
+
+    /// Add every row in `row_ids` to a reserved entry.
+    pub fn insert_reserved(&mut self, entry: Reserved, row_ids: &[u128]) {
+        self.insert_in_slot(entry.slot(), row_ids);
+    }
+
+    /// Take `row_id` out of a reserved entry.
+    pub fn remove_reserved(&mut self, entry: Reserved, row_id: u128) {
+        let (high, low) = decompose(row_id);
+        self.modify_container(entry.slot(), high, false, |c| c.remove(low));
+    }
+
+    /// The rows of a reserved entry.
+    pub fn reserved_rows(&self, entry: Reserved) -> RoaringBitmap {
+        self.load_bitmap(entry.slot())
+    }
+
+    /// Whether no row is indexed: no value has one, and no reserved entry does.
+    pub fn is_empty(&self) -> bool {
+        self.ordering.is_empty() && Reserved::ALL.iter().all(|r| self.reserved_rows(*r).is_empty())
     }
 
     /// Scalar update: make `value` the **only** value `row_id` holds for this
@@ -602,7 +655,8 @@ impl<V: Ord + Clone> FieldIndex<V> {
         result
     }
 
-    /// Remove `row_id` from every value bucket it appears in.
+    /// Remove `row_id` from every value bucket it appears in, and from the
+    /// reserved entries.
     ///
     /// Returns the slot IDs of value entries whose bitmaps became empty and
     /// were removed from the index.
@@ -662,6 +716,14 @@ impl<V: Ord + Clone> FieldIndex<V> {
                 self.ordering.remove(&value);
                 self.emptied.insert(value, slot_id);
                 removed_slots.push(slot_id);
+            }
+        }
+        for entry in Reserved::ALL {
+            if !self.slot_contains_any(entry.slot(), &groups) {
+                continue;
+            }
+            for (&high, lows) in &groups {
+                self.modify_container(entry.slot(), high, false, |c| lows.iter().fold(false, |ch, &low| c.remove(low) | ch));
             }
         }
         removed_slots

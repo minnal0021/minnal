@@ -4,38 +4,43 @@ use crate::namespace::NamespaceId;
 use std::sync::Arc;
 
 use crate::doc_store::error::DocStoreError;
-use crate::doc_store::schema::{DocStoreSchema, IndexType, KeyType};
-use crate::{AsyncDb, ExtractorFn, IndexValue, IndexValueType, RowIdFn, RowToKeyFn};
+use crate::doc_store::schema::{DocStoreSchema, IndexSpec, IndexType, KeyType};
+use crate::{AsyncDb, ExtractorFn, IndexFieldType, IndexValue, IndexValueType, RowIdFn, RowToKeyFn};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Convert an [`IndexType`] to the equivalent [`AttributeType`].
-pub(super) fn index_type_to_attr_type(t: IndexType) -> crate::doc_store::schema::AttributeType {
-    match t {
-        IndexType::Bool => crate::doc_store::schema::AttributeType::Bool,
-        IndexType::Int => crate::doc_store::schema::AttributeType::Int,
-        IndexType::Str => crate::doc_store::schema::AttributeType::Str,
+/// What `spec`'s field holds, as the index engine names it.
+pub(super) fn field_type(spec: &IndexSpec) -> IndexFieldType {
+    IndexFieldType {
+        value: match spec.index_type {
+            IndexType::Bool => IndexValueType::Bool,
+            IndexType::Int => IndexValueType::Int,
+            IndexType::Str => IndexValueType::Str,
+        },
+        list: spec.list,
     }
 }
 
-/// Convert an [`IndexType`] to the minnal_db [`IndexValueType`].
-pub(super) fn to_ivt(t: IndexType) -> IndexValueType {
-    match t {
-        IndexType::Bool => IndexValueType::Bool,
-        IndexType::Int => IndexValueType::Int,
-        IndexType::Str => IndexValueType::Str,
-    }
-}
-
-/// Build a JSON-field extractor closure for a given field name and type.
-pub(super) fn json_extractor(field: String, index_type: IndexType) -> ExtractorFn {
+/// Build the extractor closure that reads `spec`'s field from a JSON document.
+///
+/// A value the index cannot hold (another type, or a list with such a value in
+/// it) reads as absent. Writes are checked against the schema, so only a
+/// document written before the index was added can have one.
+pub(super) fn json_extractor(spec: &IndexSpec) -> ExtractorFn {
+    let IndexSpec { field, index_type, list, .. } = spec.clone();
+    let scalar = move |v: &serde_json::Value| match index_type {
+        IndexType::Bool => v.as_bool().map(IndexValue::Bool),
+        IndexType::Int => v.as_i64().map(IndexValue::Int),
+        IndexType::Str => v.as_str().map(|s| IndexValue::Str(s.to_string())),
+    };
     Arc::new(move |bytes: &[u8]| {
-        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-        match index_type {
-            IndexType::Bool => v.get(&field)?.as_bool().map(IndexValue::Bool),
-            IndexType::Int => v.get(&field)?.as_i64().map(IndexValue::Int),
-            IndexType::Str => v.get(&field)?.as_str().map(|s| IndexValue::Str(s.to_string())),
+        let doc: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let value = doc.get(&field)?;
+        if !list {
+            return scalar(value);
         }
+        let values: Option<Vec<IndexValue>> = value.as_array()?.iter().map(scalar).collect();
+        values.map(IndexValue::list)
     })
 }
 
@@ -105,16 +110,15 @@ pub(super) async fn activate_indices(db: &AsyncDb, ns_id: NamespaceId, schema: &
     }
 
     for spec in &schema.indices {
-        let ivt = to_ivt(spec.index_type);
         // register_index_field is idempotent — returns existing field_id on restart
-        let field_id = db.register_index_field(ns_id, &spec.field, ivt)?;
+        let field_id = db.register_index_field(ns_id, &spec.field, field_type(spec))?;
         // Already active: a create run again in this process (a supervised
         // restart). Activating again would map the field's files a second time.
         if db.field_index_distinct_count(ns_id, field_id).is_some() {
             continue;
         }
-        let extractor = json_extractor(spec.field.clone(), spec.index_type);
-        db.activate_field_index(ns_id, field_id, ivt, extractor).await?;
+        let extractor = json_extractor(spec);
+        db.activate_field_index(ns_id, field_id, field_type(spec), extractor).await?;
     }
 
     Ok(())

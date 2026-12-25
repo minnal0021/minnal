@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::*;
+use crate::field_index::IndexValueType;
 use crate::namespace::catalog::CatalogWrite;
 
 /// The bucket count of a namespace created without one.

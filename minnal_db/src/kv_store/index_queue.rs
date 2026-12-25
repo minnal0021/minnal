@@ -45,16 +45,17 @@ pub(crate) const QUEUE_CAP: usize = 65_536;
 
 /// One row's change to a field index, owned so that it can wait in the queue
 /// after the write that made it has released its locks. The variants are
-/// [`RowChange`]'s.
+/// [`RowChange`]'s, `None` being an absent field. A list travels as one value, so
+/// a query never sees a row between its old list and its new one.
 pub(crate) enum QueuedChange {
     /// Move the row from `old`'s bucket to `new`'s.
     Update { old: Option<IndexValue>, new: Option<IndexValue> },
     /// Make the value the row's only one.
-    Set(IndexValue),
+    Set(Option<IndexValue>),
     /// Add the row under the value, for a row in no bucket.
-    Insert(IndexValue),
+    Insert(Option<IndexValue>),
     /// Take the row out of the value's bucket.
-    Remove(IndexValue),
+    Remove(Option<IndexValue>),
     /// Take the row out of every bucket.
     RemoveAll,
 }
@@ -66,9 +67,9 @@ impl QueuedChange {
                 old: old.as_ref(),
                 new: new.as_ref(),
             },
-            Self::Set(v) => RowChange::Set(v),
-            Self::Insert(v) => RowChange::Insert(v),
-            Self::Remove(v) => RowChange::Remove(v),
+            Self::Set(v) => RowChange::Set(v.as_ref()),
+            Self::Insert(v) => RowChange::Insert(v.as_ref()),
+            Self::Remove(v) => RowChange::Remove(v.as_ref()),
             Self::RemoveAll => RowChange::RemoveAll,
         }
     }
