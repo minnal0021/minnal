@@ -119,6 +119,7 @@ const VTIP = {
   probe_strategy: 'adaptive (default): read the nearest max_probes postings, then keep reading the next-nearest in waves until Pass 1 has first_pass_top_k documents (matching ones, for a filtered search) or has read probe_ceiling postings; nothing extra when the first max_probes hold enough. fixed: read max_probes postings and stop, which bounds a search\'s cost. Overridable per request.',
   probe_ceiling: 'Most postings an adaptive search reads (at least max_probes, at most 4,096; default 4,096). Overridable per request.',
   filter_strategy: 'How a filtered search applies its predicate. auto (default): score every matching document directly when that is estimated cheaper than reading the index, switching to it mid-search if the index holds the matches more sparsely than estimated. exact: always score every match. inline: always read the index, checking the predicate on each candidate. A predicate matching at most first_pass_top_k documents always scores every match. Overridable per request.',
+  chunk_weight: 'Share of a result\'s final score that comes from its best-matching chunk, 0 to 1; the rest is the whole document\'s score. 0 (default) ranks by the whole document alone. Around 0.5 can help when documents are long and one passage is what makes them relevant; it can also make ranking worse, so measure it on your own data. Above 0, a filtered search that scores every match directly takes longer. Overridable per request.',
   first_pass_top_k: 'Candidates Pass 1 hands to Pass 2 for re-ranking.',
   top_k: 'Results returned by default.',
   target_posting_size: 'Target posting size in chunks; split above 2 × target.',
@@ -1300,7 +1301,8 @@ function renderVopsSettings() {
             row('top_k', se.top_k, ds.top_k, 'yes; per request'),
             row('probe_strategy', se.probe_strategy, ds.probe_strategy, 'yes; per request'),
             row('probe_ceiling', se.probe_ceiling, ds.probe_ceiling, 'yes; per request'),
-            row('filter_strategy', se.filter_strategy, ds.filter_strategy, 'yes; per request')])}
+            row('filter_strategy', se.filter_strategy, ds.filter_strategy, 'yes; per request'),
+            row('chunk_weight', se.chunk_weight, ds.chunk_weight, 'yes; per request')])}
           ${group('Partition maintenance', [
             row('target_posting_size', mt.target_posting_size, dm.target_posting_size, 'yes'),
             row('split_limit', p.split_limit, dm.split_limit, 'derived (2 × target)'),
