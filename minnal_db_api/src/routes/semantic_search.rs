@@ -22,7 +22,7 @@
 //!
 //! Both also take optional `top_k`, `min_probes`, `max_probes`,
 //! `first_pass_top_k`, `probe_strategy` (`"adaptive"` or `"fixed"`),
-//! `probe_ceiling`, `page_no` and `page_size` (`limit` is accepted as a
+//! `probe_ceiling`, `chunk_weight` (0 to 1), `page_no` and `page_size` (`limit` is accepted as a
 //! query-parameter alias for `page_size`). The filtered endpoint also takes
 //! `filter_strategy` (`"auto"`, `"exact"` or `"inline"`).
 //!
@@ -92,7 +92,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use minnal_db::doc_store::schema::vector_settings::{FilterStrategy, ProbeStrategy, SearchSpec};
+use minnal_db::doc_store::schema::vector_settings::{FilterStrategy, ProbeStrategy, Ratio, SearchSpec};
 use minnal_db::{DocId, DocStoreError, Pagination};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -101,7 +101,7 @@ use crate::{AppState, error::AppError, id::doc_id_to_value};
 
 /// One request's search overrides. Validated by the store against the same
 /// ranges as the namespace's settings (out of range is a 400).
-pub(crate) fn search_overrides(top_k: Option<Limit>, probe: ProbeOverrides, first_pass_top_k: Option<u32>) -> SearchSpec {
+pub(crate) fn search_overrides(top_k: Option<Limit>, probe: ProbeOverrides, first_pass_top_k: Option<u32>, chunk_weight: Option<f64>) -> SearchSpec {
     SearchSpec {
         min_probes: probe.min_probes,
         max_probes: probe.max_probes,
@@ -110,6 +110,7 @@ pub(crate) fn search_overrides(top_k: Option<Limit>, probe: ProbeOverrides, firs
         probe_strategy: probe.probe_strategy,
         probe_ceiling: probe.probe_ceiling,
         filter_strategy: None,
+        chunk_weight: chunk_weight.map(Ratio),
     }
 }
 
@@ -183,6 +184,10 @@ pub struct SemanticSearchRequest {
     /// `max_probes`, at most 4096), for this request only. When `None`, the
     /// namespace's `search.probe_ceiling` is used.
     pub probe_ceiling: Option<u32>,
+    /// Override the share of the final score taken from a document's best chunk
+    /// (0 to 1), for this request only. When `None`, the namespace's
+    /// `search.chunk_weight` is used.
+    pub chunk_weight: Option<f64>,
     #[serde(default)]
     pub page_size: Limit,
     #[serde(default = "default_page_no")]
@@ -225,6 +230,10 @@ pub struct SemanticSearchFilteredRequest {
     /// `"inline"`), for this request only. When `None`, the namespace's
     /// `search.filter_strategy` is used.
     pub filter_strategy: Option<FilterStrategy>,
+    /// Override the share of the final score taken from a document's best chunk
+    /// (0 to 1), for this request only. When `None`, the namespace's
+    /// `search.chunk_weight` is used.
+    pub chunk_weight: Option<f64>,
     #[serde(default)]
     pub page_size: Limit,
     #[serde(default = "default_page_no")]
@@ -236,9 +245,11 @@ pub struct SemanticSearchFilteredRequest {
 pub struct SemanticSearchResult {
     /// Document identifier serialised according to the namespace's `key_type`.
     pub id: serde_json::Value,
-    /// Estimated dot-product similarity to the query (higher = more similar).
+    /// The score results are ranked by (higher = more similar): the whole
+    /// document's estimated dot-product similarity to the query, averaged with
+    /// its best chunk's under a `chunk_weight`.
     pub dot_product: f32,
-    /// Per-document error bound from the quantised vector index.
+    /// Error bound of the whole-document estimate.
     pub error_bound: f32,
     /// The stored document value. Always present: candidates whose document no
     /// longer exists in the store (orphaned vector-index entries) are filtered
@@ -268,7 +279,7 @@ pub async fn query(
         .search_semantic(
             &ns,
             &req.query,
-            &search_overrides(req.top_k, req.probe(), req.first_pass_top_k),
+            &search_overrides(req.top_k, req.probe(), req.first_pass_top_k, req.chunk_weight),
             pagination,
         )
         .await
@@ -313,7 +324,7 @@ pub async fn query_filtered(
             &req.predicate,
             &SearchSpec {
                 filter_strategy: req.filter_strategy,
-                ..search_overrides(req.top_k, req.probe(), req.first_pass_top_k)
+                ..search_overrides(req.top_k, req.probe(), req.first_pass_top_k, req.chunk_weight)
             },
             pagination,
         )

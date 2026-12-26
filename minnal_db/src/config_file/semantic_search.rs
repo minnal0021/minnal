@@ -162,6 +162,8 @@ pub struct SearchDefaultsSection {
     /// `"auto"`, `"exact"` or `"inline"`: how a search with a predicate
     /// applies it.
     pub filter_strategy: String,
+    /// Share of the final score taken from a document's best chunk, 0 to 1.
+    pub chunk_weight: f64,
 }
 
 impl Default for SearchDefaultsSection {
@@ -175,6 +177,7 @@ impl Default for SearchDefaultsSection {
             probe_strategy: d::PROBE_STRATEGY.to_owned(),
             probe_ceiling: d::PROBE_CEILING,
             filter_strategy: d::FILTER_STRATEGY.to_owned(),
+            chunk_weight: d::CHUNK_WEIGHT,
         }
     }
 }
@@ -253,6 +256,7 @@ impl SemanticSearchSection {
                 probe_strategy: ProbeStrategy::from_name(&s.probe_strategy).unwrap_or_default(),
                 probe_ceiling: s.probe_ceiling,
                 filter_strategy: FilterStrategy::from_name(&s.filter_strategy).unwrap_or_default(),
+                chunk_weight: Ratio(s.chunk_weight),
             },
             maintenance: MaintenanceSettings {
                 target_posting_size: m.target_posting_size,

@@ -17,7 +17,8 @@
 //! The sparse namespace stores the chunk codes (the namespace's Pass-1 width: 1, 2 or 4 bits
 //! per dimension) keyed by IVF cluster, enabling
 //! fast first-pass scans by cluster prefix.  The meta namespace tracks which clusters each
-//! document's chunks were assigned to, used only by delete/upsert to clean up stale keys.
+//! document's chunks were assigned to: delete/upsert clean up stale keys through it, and a
+//! search that needs a given document's chunks finds them through it.
 //! The dense namespace stores the full-precision multi-bit embedding keyed directly by
 //! document ID, enabling O(1) lookups in the re-ranking pass without a meta indirection.
 //!
@@ -61,7 +62,7 @@
 //! document whose vectors may be out of date, and recovery after a crash is
 //! draining it; nothing scans the documents.
 
-use crate::semantic_search::index::vector_index::{QuantisationStyle, SparseScan, VectorKvStore};
+use crate::semantic_search::index::vector_index::{DocChunkEntries, QuantisationStyle, SparseScan, VectorKvStore};
 use crate::semantic_search::{PostingDelta, VectorIndex, composite_key};
 use crate::{AsyncDb, AsyncNamespace};
 
@@ -93,7 +94,8 @@ pub fn sparse_vectors_ns(namespace: &str) -> String {
 }
 
 /// Internal namespace tracking which clusters each document's sparse chunks belong to.
-/// Used only by delete/upsert — not read during search.
+/// Read by delete and upsert, and by a search that scores chunks by document
+/// (`get_doc_chunks_batch`).
 pub fn sparse_vectors_meta_ns(namespace: &str) -> String {
     format!("{}_sparse_vector_meta", namespace)
 }
@@ -488,21 +490,29 @@ pub async fn has_any_vector_state(db: &AsyncDb, namespace: &str, doc_id_bytes: &
 ///
 /// `scan_sparse_cluster` performs a 4-byte cluster prefix scan on `{ns}_sparse_vector`.
 /// `get_dense_entry` performs a direct key lookup on `{ns}_dense_vector`.
+/// `get_doc_chunks_batch` finds each document's clusters in
+/// `{ns}_sparse_vector_meta`, then looks its entries up by key.
 ///
-/// Both namespaces are resolved once at construction time so that
+/// The namespaces are resolved once at construction time so that
 /// `scan_sparse_cluster` and `get_dense_entry` never pay a namespace-lookup
 /// cost per call. Resolved without creating them: a search that outlives its
 /// store's drop must not bring them back, and what is absent reads as empty.
 pub struct DbVectorStore {
     sparse_ns: Option<AsyncNamespace>,
+    sparse_meta_ns: Option<AsyncNamespace>,
     dense_ns: Option<AsyncNamespace>,
 }
 
 impl DbVectorStore {
     pub async fn new(db: &AsyncDb, namespace: &str) -> Result<Self, crate::KVError> {
         let sparse_ns = db.existing_namespace(sparse_vectors_ns(namespace)).await?;
+        let sparse_meta_ns = db.existing_namespace(sparse_vectors_meta_ns(namespace)).await?;
         let dense_ns = db.existing_namespace(dense_vectors_ns(namespace)).await?;
-        Ok(Self { sparse_ns, dense_ns })
+        Ok(Self {
+            sparse_ns,
+            sparse_meta_ns,
+            dense_ns,
+        })
     }
 }
 
@@ -536,6 +546,35 @@ impl VectorKvStore for DbVectorStore {
             Some(dense_ns) => dense_ns.get_multiple(doc_ids.to_vec()).await,
             None => Ok(vec![None; doc_ids.len()]),
         }
+    }
+
+    async fn get_doc_chunks_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<DocChunkEntries>, crate::KVError> {
+        let mut chunks: Vec<DocChunkEntries> = vec![Vec::new(); doc_ids.len()];
+        let (Some(sparse_ns), Some(meta_ns)) = (&self.sparse_ns, &self.sparse_meta_ns) else {
+            return Ok(chunks);
+        };
+        let metas = meta_ns.get_multiple(doc_ids.to_vec()).await?;
+        // Every entry to read, as (the document's position, its cluster).
+        let mut wanted: Vec<(usize, u32)> = Vec::new();
+        for (doc, meta) in metas.iter().enumerate() {
+            let Some(bytes) = meta else { continue };
+            match decode_sparse_meta(bytes) {
+                Some(meta) => wanted.extend(meta.posting_ids().map(|cluster_id| (doc, cluster_id))),
+                None => log::warn!("skipping the chunks of a document whose index record is corrupt ({} bytes)", bytes.len()),
+            }
+        }
+        let keys = wanted
+            .iter()
+            .map(|&(doc, cluster_id)| composite_key::encode(cluster_id, &doc_ids[doc]))
+            .collect();
+        // An entry missing here was deleted by a re-embed since its record was
+        // read; the document keeps the entries that are there.
+        for ((doc, cluster_id), raw) in wanted.into_iter().zip(sparse_ns.get_multiple(keys).await?) {
+            if let Some(raw) = raw {
+                chunks[doc].push((cluster_id, raw));
+            }
+        }
+        Ok(chunks)
     }
 
     async fn scan_sparse_clusters_batch(&self, cluster_ids: &[u32]) -> Result<SparseScan, crate::KVError> {

@@ -450,7 +450,7 @@ embedding_service_url = "http://localhost:8001"
 #
 # Copied into a store's schema when it enables semantic search; a search
 # request can still override min_probes, max_probes, first_pass_top_k,
-# top_k, probe_strategy, probe_ceiling and filter_strategy.
+# top_k, probe_strategy, probe_ceiling, filter_strategy and chunk_weight.
 # ---------------------------------------------------------------------------
 [semantic_search.search_defaults]
 
@@ -481,6 +481,13 @@ embedding_service_url = "http://localhost:8001"
 # Either way, a predicate matching at most first_pass_top_k documents scores
 # every match. Default: "auto".
 # filter_strategy = "auto"
+
+# How much of a result's final score comes from its best-matching chunk (a
+# passage of a few sentences), from 0 to 1. The rest comes from the document as a
+# whole. 0 ranks by the whole document alone. 0.5 can help when documents are
+# long and one passage is what makes them relevant, such as one job in a
+# profile; measure it on your own data. Default: 0.
+# chunk_weight = 0.0
 
 # ---------------------------------------------------------------------------
 # [[semantic_search.supported_models]] — optional list of allowed models

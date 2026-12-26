@@ -293,6 +293,7 @@ impl Sweep<'_> {
             postings: self.ivf.postings(),
             max_probes: n,
             adaptive: true,
+            reads_chunks: self.config.ranks_by_chunks(),
         });
         let keys: Vec<Vec<u8>> = matches.iter().map(|&d| (d as u64).to_be_bytes().to_vec()).collect();
         let test = predicate.test();

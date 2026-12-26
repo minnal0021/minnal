@@ -161,6 +161,7 @@ pub async fn vector_recall_check(
             ..Default::default()
         },
         None,
+        None,
     );
     match state.store.vector_recall_check(&ns, &check, &overrides).await {
         Ok(r) => {

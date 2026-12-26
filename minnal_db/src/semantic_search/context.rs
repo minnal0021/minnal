@@ -366,6 +366,7 @@ impl SemanticSearchContext {
             probe: probe_settings(&settings.search),
             first_pass_sparse_search_top_k: settings.search.first_pass_top_k as usize,
             top_k_results: settings.search.top_k as usize,
+            chunk_weight: settings.search.chunk_weight.0 as f32,
             ..self.config.clone()
         };
         Ok(NamespaceSemantics {
@@ -411,6 +412,7 @@ impl NamespaceSemantics {
         self.search = s;
         self.config.first_pass_sparse_search_top_k = s.first_pass_top_k as usize;
         self.config.top_k_results = s.top_k as usize;
+        self.config.chunk_weight = s.chunk_weight.0 as f32;
         Ok(self)
     }
 }

@@ -11,11 +11,19 @@
 //! would never find it either. Design: `Filtered-Search-Design.md` → *Part 1*.
 //!
 //! Whole-document codes are encoded against the zero centre and do not depend
-//! on the partition, so the exact path needs no routing epoch: a split or a
-//! rebuild cannot change what it reads.
+//! on the partition, so without a `chunk_weight` the exact path needs no routing
+//! epoch: a split or a rebuild cannot change what it reads.
+//!
+//! With a `chunk_weight`, a match's score also takes in its best chunk
+//! (`best_chunk`). Its chunks are found through its document record and read by
+//! key, still with no posting read, but where they are filed does depend on the
+//! partition: the caller then holds the routing epoch, and `layout` must be a
+//! snapshot taken inside it.
 
 use log::debug;
 
+use super::best_chunk::best_chunks;
+use super::pass1::Pass1Scorer;
 use super::pass2::{DenseScorer, TopK};
 use super::{SCORING_GATE, SemanticSearchConfig};
 use crate::semantic_search::cluster::IvfLayout;
@@ -30,8 +38,9 @@ const EXACT_BATCH: usize = 2_048;
 
 /// Score every document of `doc_ids` against the whole-query embedding
 /// `query_dense_embedding` and return the best `top_k` (`config.top_k_results`
-/// when `None`), best first. `layout` supplies only the rotation codes are
-/// stored in.
+/// when `None`), best first. `layout` supplies the rotation codes are stored in
+/// and, with a `chunk_weight`, the centres chunk codes are decoded with; the
+/// caller then holds the partition's routing epoch.
 ///
 /// Each batch's dense entries are read with no permit held, then scored
 /// holding a `SCORING_GATE` permit, which is released before the next read:
@@ -73,19 +82,24 @@ where
         return Ok(vec![]);
     }
     debug!("exact search: scoring {} matching documents", doc_ids.len());
-    let scorer = DenseScorer::new(
-        namespace,
-        config.number_of_bits_for_dense_quantisation,
-        query_dense_embedding,
-        layout.rotate(query_dense_embedding),
-    );
+    let rotated = layout.rotate(query_dense_embedding);
+    let queries = [query_dense_embedding.to_vec()];
+    let chunk_scorer = config
+        .ranks_by_chunks()
+        .then(|| Pass1Scorer::new(config, namespace, layout, &queries, vec![rotated.clone()]));
+    let scorer = DenseScorer::new(namespace, config.number_of_bits_for_dense_quantisation, query_dense_embedding, rotated);
     let mut top = TopK::new(top_k.unwrap_or(config.top_k_results));
     let mut doc_ids = doc_ids.into_iter().peekable();
     while doc_ids.peek().is_some() {
         let ids: Vec<Vec<u8>> = doc_ids.by_ref().take(batch).collect();
         let raw = kv_store.get_dense_entries_batch(&ids).await?;
+        let chunks = match &chunk_scorer {
+            Some(_) => kv_store.get_doc_chunks_batch(&ids).await?,
+            None => Vec::new(),
+        };
         let _permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
-        top.extend(scorer.score_all(ids, raw));
+        let best = chunk_scorer.as_ref().map(|s| best_chunks(config, s, &ids, &chunks));
+        top.extend(scorer.score_all(ids, raw, best.as_ref()));
     }
     Ok(top.into_results())
 }

@@ -43,7 +43,7 @@ use crate::KVError;
 use crate::db::indexing::row_filter::RowFilter;
 use crate::kv_store::KVStore;
 use crate::semantic_search::cluster::ProbeSettings;
-use crate::semantic_search::index::vector_index::{ClusterEntries, SparseScan, VectorKvStore};
+use crate::semantic_search::index::vector_index::{ClusterEntries, DocChunkEntries, SparseScan, VectorKvStore};
 use crate::semantic_search::service::{FilterPath, FilterPlanInput, SearchOutcome, SemanticSearchConfig, filter_plan, search_filtered_with_report};
 use crate::semantic_search::vector_kv::{DbVectorStore, sparse_vectors_ns};
 
@@ -72,6 +72,10 @@ impl VectorKvStore for Prototype<'_> {
 
     async fn get_dense_entries_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, KVError> {
         self.store.get_dense_entries_batch(doc_ids).await
+    }
+
+    async fn get_doc_chunks_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<DocChunkEntries>, KVError> {
+        self.store.get_doc_chunks_batch(doc_ids).await
     }
 
     async fn scan_sparse_clusters_batch(&self, cluster_ids: &[u32]) -> Result<SparseScan, KVError> {
@@ -140,6 +144,7 @@ impl InlineCost<'_> {
                     postings: self.ivf.postings(),
                     max_probes: n,
                     adaptive: true,
+                    reads_chunks: self.config.ranks_by_chunks(),
                 });
                 if path == FilterPath::Exact {
                     continue;

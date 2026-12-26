@@ -191,6 +191,10 @@ pub struct KvSemanticSearchRequest {
     pub first_pass_top_k: Option<u32>,
     pub probe_strategy: Option<minnal_db::doc_store::schema::vector_settings::ProbeStrategy>,
     pub probe_ceiling: Option<u32>,
+    /// Override the share of the final score taken from a document's best chunk
+    /// (0 to 1), for this request only. When `None`, the namespace's
+    /// `search.chunk_weight` is used.
+    pub chunk_weight: Option<f64>,
     #[serde(default)]
     pub page_size: Limit,
     #[serde(default = "default_page_no")]
@@ -228,7 +232,7 @@ pub async fn search_kv_semantic(
         .kv_search_semantic(
             &ns,
             &req.query,
-            &super::semantic_search::search_overrides(req.top_k, req.probe(), req.first_pass_top_k),
+            &super::semantic_search::search_overrides(req.top_k, req.probe(), req.first_pass_top_k, req.chunk_weight),
             pagination,
         )
         .await

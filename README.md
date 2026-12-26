@@ -204,7 +204,7 @@ Each document write triggers a **single embedding service call** that embeds one
 
 2. **Chunk codes (sparse)** — the document text is split into overlapping chunks using a sliding window (`window_size`, `sliding_size`). Each chunk is independently embedded and quantised to 1 bit per dimension by default. Stored in a `{ns}_sparse_vector` namespace under composite keys `[posting_id (4 bytes) || doc_id]`. At 1 bit, each chunk code is 96 bytes — a 32× reduction, enabling fast posting prefix scans over large corpora. A store can choose 2 or 4 bits instead (`vector_index.quantisation.pass1_bits`, fixed once semantic search is enabled): chunks are placed in the right posting more often and Pass 1 hands a better candidate list to Pass 2, at the cost of storage (1.7× at 2 bits, 3× at 4) and, at 4 bits, slower searches. On SciFact and FiQA the final ranking was the same at every width; see [*Choosing a Pass-1 width*](minnal_db/src/semantic_search/docs/Semantic-Search-Architecture.md#choosing-a-pass-1-width).
 
-A third namespace, `{ns}_sparse_vector_meta`, records which postings hold each document's sparse chunks, and how many, used for stale-key cleanup on delete and upsert and to count each posting's size.
+A third namespace, `{ns}_sparse_vector_meta`, records which postings hold each document's sparse chunks, and how many, used for stale-key cleanup on delete and upsert, to count each posting's size, and to find a given document's chunks.
 
 #### Two-Pass Search
 
@@ -219,7 +219,8 @@ A third namespace, `{ns}_sparse_vector_meta`, records which postings hold each d
 **Pass 2 — Dense (MultiBit):**
 1. MultiBit entries for all sparse candidates are fetched directly from `{ns}_dense_vector` by `doc_id` in one batch — a direct lookup per candidate, no posting scan.
 2. Candidates are scored in parallel. Whole-document codes are encoded against a zero centre, so one estimator serves every candidate.
-3. The top-K results are returned, sorted by estimated dot product (higher = more similar).
+3. If the store sets a `chunk_weight` (0 to 1, default 0), each score is averaged with the document's best chunk score, which counts for that share. This can rank long documents better when a single passage is what makes them relevant.
+4. The top-K results are returned, highest score first.
 
 The attribute-predicate filter is applied **only in Pass 1**. Pass 2 operates on the already-filtered candidate list.
 

@@ -208,6 +208,7 @@ impl DocStore {
                         postings: partition.postings(),
                         max_probes: ns.config.probe.per_query(),
                         adaptive: ns.config.probe.ceiling.is_some(),
+                        reads_chunks: ns.config.ranks_by_chunks(),
                     },
                 )
             };
@@ -274,7 +275,8 @@ impl DocStore {
 
             // Exact: every match scored by Pass 2's estimator, with no posting
             // read (`Filtered-Search-Design.md` → Part 1). Whole-document codes
-            // do not depend on the partition, so no routing epoch is taken.
+            // do not depend on the partition; the matches' chunks do, and a
+            // `chunk_weight` reads them, so the routing epoch is held for those.
             let report = SearchReport {
                 probe,
                 filter: Some(FilterReport {
@@ -295,6 +297,11 @@ impl DocStore {
             let query_dense = match query_dense {
                 Some(q) => q,
                 None => ns.query_embeddings(&self.db, query_text).await?.0,
+            };
+            let _epoch = if ns.config.ranks_by_chunks() {
+                Some(ns.partition.read_epoch().await)
+            } else {
+                None
             };
             let partition = ns.partition.snapshot();
             let all = crate::semantic_search::service::search_exact(&ns.config, namespace, &*partition, &query_dense, &db_store, keys, None).await?;
@@ -375,6 +382,7 @@ mod tests {
             postings: 1_000,
             max_probes: 256,
             adaptive: true,
+            reads_chunks: false,
         };
         for s in [FilterStrategy::Auto, FilterStrategy::Exact, FilterStrategy::Inline] {
             assert_eq!(filter_path(s, &input(1_000)), FilterPath::Exact);

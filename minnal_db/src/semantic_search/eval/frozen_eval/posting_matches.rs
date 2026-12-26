@@ -178,6 +178,7 @@ impl InlineCost<'_> {
             postings: self.ivf.postings(),
             max_probes: n,
             adaptive: true,
+            reads_chunks: self.config.ranks_by_chunks(),
         });
         let mut t = Tally::default();
         for qi in 0..self.frozen.n_queries() {

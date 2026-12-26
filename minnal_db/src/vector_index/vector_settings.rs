@@ -199,6 +199,9 @@ pub struct SearchSpec {
     /// How a search with a predicate applies it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_strategy: Option<FilterStrategy>,
+    /// Share of the final score taken from a document's best chunk (0 to 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_weight: Option<Ratio>,
 }
 
 /// How a namespace's partition is maintained: the split and merge limits, the
@@ -412,6 +415,9 @@ pub struct SearchSettings {
     pub probe_ceiling: u32,
     /// How a search with a predicate applies it.
     pub filter_strategy: FilterStrategy,
+    /// Share of the final score taken from a document's best chunk; the rest
+    /// is its whole-document score. 0 ranks by the whole document alone.
+    pub chunk_weight: Ratio,
 }
 
 impl Default for SearchSettings {
@@ -424,6 +430,7 @@ impl Default for SearchSettings {
             probe_strategy: ProbeStrategy::default(),
             probe_ceiling: defaults::semantic_search::search_defaults::PROBE_CEILING,
             filter_strategy: FilterStrategy::default(),
+            chunk_weight: Ratio(defaults::semantic_search::search_defaults::CHUNK_WEIGHT),
         }
     }
 }
@@ -551,6 +558,13 @@ impl SearchSettings {
                 format!("must be at least max_probes ({}), got {}", self.max_probes, self.probe_ceiling),
             ));
         }
+        // Written so that NaN fails too.
+        if !(0.0..=1.0).contains(&self.chunk_weight.0) {
+            return Err(invalid(
+                "search.chunk_weight",
+                format!("must be between 0 and 1, got {}", self.chunk_weight),
+            ));
+        }
         Ok(())
     }
 }
@@ -571,6 +585,7 @@ impl SearchSpec {
             probe_strategy: self.probe_strategy.unwrap_or(base.probe_strategy),
             probe_ceiling: self.probe_ceiling.unwrap_or(base.probe_ceiling.max(max_probes)),
             filter_strategy: self.filter_strategy.unwrap_or(base.filter_strategy),
+            chunk_weight: self.chunk_weight.unwrap_or(base.chunk_weight),
         };
         s.validate()?;
         Ok(s)
@@ -631,6 +646,7 @@ impl VectorIndexSpec {
                 probe_strategy: search.probe_strategy.unwrap_or(d.probe_strategy),
                 probe_ceiling: search.probe_ceiling.unwrap_or(d.probe_ceiling.max(max_probes)),
                 filter_strategy: search.filter_strategy.unwrap_or(d.filter_strategy),
+                chunk_weight: search.chunk_weight.unwrap_or(d.chunk_weight),
             },
             maintenance: self.maintenance.unwrap_or_default().apply(defaults.maintenance)?,
         };
@@ -725,6 +741,7 @@ impl VectorIndexSettings {
                 probe_strategy: Some(self.search.probe_strategy),
                 probe_ceiling: Some(self.search.probe_ceiling),
                 filter_strategy: Some(self.search.filter_strategy),
+                chunk_weight: Some(self.search.chunk_weight),
             }),
             maintenance: Some(MaintenanceSpec {
                 target_posting_size: Some(self.maintenance.target_posting_size),
@@ -862,6 +879,7 @@ mod tests {
                 probe_strategy: ProbeStrategy::Adaptive,
                 probe_ceiling: 4096,
                 filter_strategy: FilterStrategy::Auto,
+                chunk_weight: Ratio(0.0),
             }
         );
     }
@@ -1057,6 +1075,36 @@ mod tests {
         for field in ["n_probes", "probe_budget_entries", "probe_budget_fraction", "probe_budget_floor"] {
             assert!(serde_json::from_str::<VectorIndexSpec>(&format!(r#"{{"search":{{"{field}":64}}}}"#)).is_err());
         }
+    }
+
+    /// The best chunk's share is 0 unless set, lies in [0, 1], and a request's
+    /// value replaces the namespace's.
+    #[test]
+    fn chunk_weight_rules() {
+        let weight = |json: &str| spec(&format!(r#"{{"search":{json}}}"#)).resolve().map(|s| s.search.chunk_weight.0);
+        assert_eq!(weight("{}").unwrap(), 0.0);
+        for ok in [0.0, 0.5, 1.0] {
+            assert_eq!(weight(&format!(r#"{{"chunk_weight":{ok}}}"#)).unwrap(), ok);
+        }
+        for bad in ["-0.1", "1.1"] {
+            let e = weight(&format!(r#"{{"chunk_weight":{bad}}}"#)).unwrap_err().to_string();
+            assert!(e.contains("search.chunk_weight"), "{e}");
+        }
+        let set = |w: Option<f64>, base: f64| {
+            let base = SearchSettings {
+                chunk_weight: Ratio(base),
+                ..SearchSettings::default()
+            };
+            SearchSpec {
+                chunk_weight: w.map(Ratio),
+                ..Default::default()
+            }
+            .apply(base)
+            .map(|s| s.chunk_weight.0)
+        };
+        assert_eq!(set(None, 0.5).unwrap(), 0.5);
+        assert_eq!(set(Some(0.0), 0.5).unwrap(), 0.0);
+        assert!(set(Some(f64::NAN), 0.5).is_err());
     }
 
     /// The strategy is adaptive by default and names parse both ways; the

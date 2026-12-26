@@ -132,6 +132,8 @@ arguments that make up most of the relevant set.
 - **MaxSim stays as the candidate generator.** Its length bias matters for the
   order within the top 10, not for recall at 1,000: two-pass matches dense
   scoring of every document in all eight pairs.
+- **A mix of the two scores is a separate question**, which this study does not
+  cover: `best-chunk-ranking-study.md`.
 - **Nothing to change in code.** The qwen SciFact result that prompted this was
   within noise.
 
