@@ -440,7 +440,7 @@ select { cursor: pointer; }
 .field-builder { display: flex; flex-direction: column; gap: 8px; }
 .field-row {
   display: grid;
-  grid-template-columns: 1fr 90px 90px 1fr 32px;
+  grid-template-columns: 1fr 76px 36px 84px 1fr 50px 28px;
   gap: 8px; align-items: center;
   padding: 8px 10px;
   background: var(--bg-3); border: 1px solid var(--border);
@@ -465,7 +465,7 @@ select { cursor: pointer; }
 .field-remove-btn:hover { background: var(--error-dim); color: var(--error); }
 .field-builder-header {
   display: grid;
-  grid-template-columns: 1fr 90px 90px 1fr 32px;
+  grid-template-columns: 1fr 76px 36px 84px 1fr 50px 28px;
   gap: 8px; padding: 0 10px;
   font-size: 11px; font-weight: 700; letter-spacing: .5px; color: var(--text-3);
 }

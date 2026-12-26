@@ -66,6 +66,10 @@ function fmtUptime(s) {
   if (m > 0) return `${m}m ${sec}s`;
   return `${sec}s`;
 }
+// The server's limits (minnal `MAX_INDICES`, `MAX_LIST_VALUES`).
+const MAX_INDICES     = 10;  // indexed fields per store
+const MAX_LIST_VALUES = 64;  // values in one document's array, for an indexed list field
+
 function esc(str) {
   return String(str)
     .replace(/&/g,'&amp;').replace(/</g,'&lt;')
@@ -130,9 +134,15 @@ function docRangeStartPlaceholder(s) {
   }
 }
 
-function idxTypeBadge(it) {
-  return `<span class="badge badge-${it}">${it}</span>`;
+/** A field's type as text: `str`, or
+ *  `list of str` for a list field (`"list": true` in the schema). */
+function fieldTypeLabel(type, list) {
+  return list ? `list of ${type}` : type;
 }
+function fieldTypeBadge(type, list) {
+  return `<span class="badge badge-${esc(type)}">${esc(fieldTypeLabel(type, list))}</span>`;
+}
+const LIST_FIELD_TIP = `The field holds an array of this type, at most ${MAX_LIST_VALUES} values when indexed. Query it with CONTAINS, CONTAINS ANY or CONTAINS ALL.`;
 function kvValueTypeBadge(vt) {
   const cls = vt === 'vec_f32' ? 'badge-vec_f32' : `badge-${vt}`;
   return `<span class="badge ${cls}">${vt}</span>`;
@@ -386,13 +396,13 @@ function renderSchemaTab() {
   const indices       = s.indices ?? [];
   const attrs         = s.attributes ?? [];
   const embedFields   = new Set(s.embedding_fields ?? []);
-  const limit         = 5;
 
   const indiceRows = indices.length
     ? indices.map(ix => `
         <tr>
           <td class="text-mono">${esc(ix.field)}</td>
-          <td>${idxTypeBadge(ix.index_type)}</td>
+          <td>${fieldTypeBadge(ix.index_type, ix.list)}</td>
+          <td>${ix.description ? esc(ix.description) : '<span class="text-muted">—</span>'}</td>
           <td><span class="badge badge-indexed">● Active</span></td>
           <td id="progress-${esc(ix.field)}"></td>
           <td>
@@ -402,13 +412,13 @@ function renderSchemaTab() {
             </button>
           </td>
         </tr>`).join('')
-    : '<tr><td colspan="5" class="text-muted" style="padding:12px">No indices defined</td></tr>';
+    : '<tr><td colspan="6" class="text-muted" style="padding:12px">No indices defined</td></tr>';
 
   const attrRows = attrs.length
     ? attrs.map(a => `
         <tr>
           <td class="text-mono">${esc(a.name)}</td>
-          <td>${idxTypeBadge(a.attr_type)}</td>
+          <td>${fieldTypeBadge(a.attr_type, a.list)}</td>
           <td>${a.description ? esc(a.description) : '<span class="text-muted">—</span>'}</td>
           <td style="text-align:center">
             ${embedFields.has(a.name) ? '<span class="badge badge-indexed">✓ Embed</span>' : ''}
@@ -416,7 +426,7 @@ function renderSchemaTab() {
           <td>
             <div class="gap-8">
               <button class="btn btn-xs btn-ghost"
-                      onclick="showEditAttributeModal('${esc(s.namespace)}','${esc(a.name)}','${esc(a.attr_type)}','${esc(a.description??'')}')">
+                      onclick="showEditAttributeModal('${esc(s.namespace)}','${esc(a.name)}')">
                 Edit
               </button>
               <button class="btn btn-xs btn-danger"
@@ -445,15 +455,15 @@ function renderSchemaTab() {
 
     <div class="section">
       <div class="section-header">
-        <span class="section-title">INDICES (${indices.length} / ${limit})</span>
+        <span class="section-title">INDICES (${indices.length} / ${MAX_INDICES})</span>
         <button class="btn btn-sm btn-accent"
-                ${indices.length >= limit ? 'disabled title="Max 5 indices"' : ''}
+                ${indices.length >= MAX_INDICES ? `disabled title="Max ${MAX_INDICES} indices"` : ''}
                 onclick="showAddIndexModal('${esc(s.namespace)}')">+ Add Index</button>
       </div>
       <div class="tbl-wrap">
         <table class="tbl">
           <thead><tr>
-            <th>Field</th><th>Type</th><th>Status</th><th style="width:200px">Progress</th><th></th>
+            <th>Field</th><th>Type</th><th>Description</th><th>Status</th><th style="width:200px">Progress</th><th></th>
           </tr></thead>
           <tbody>${indiceRows}</tbody>
         </table>
@@ -699,8 +709,8 @@ function showCreateStoreModal() {
         </span>
       </div>
       <div class="field-builder-header">
-        <span>Field Name</span><span>Type</span><span style="text-align:center">Indexed</span>
-        <span>Description</span><span style="text-align:center" title="Check to include this field in semantic search embedding (str type only)">Embed</span><span></span>
+        <span>Field Name</span><span>Type</span><span style="text-align:center" title="${LIST_FIELD_TIP}">List</span><span style="text-align:center">Indexed</span>
+        <span>Description</span><span style="text-align:center" title="Check to include this field in semantic search embedding (str type only, not a list)">Embed</span><span></span>
       </div>
       <div id="cs-fields" class="field-builder"></div>
       <div class="add-field-row">
@@ -775,14 +785,16 @@ function addCreateStoreField() {
   row.id = `cs-field-${idx}`;
   row.innerHTML = `
     <input type="text" class="field-name" placeholder="field_name" />
-    <select class="field-type" onchange="onFieldTypeChange(this, ${idx})">
+    <select class="field-type" onchange="syncFieldRow(${idx})">
       <option value="str">str</option>
       <option value="int">int</option>
       <option value="bool">bool</option>
     </select>
+    <label class="indexed-toggle" title="${LIST_FIELD_TIP}">
+      <input type="checkbox" class="field-list" onchange="syncFieldRow(${idx})" />
+    </label>
     <label class="indexed-toggle">
-      <input type="checkbox" class="field-indexed"
-             onchange="onIndexedChange(this, ${idx})" />
+      <input type="checkbox" class="field-indexed" onchange="syncFieldRow(${idx})" />
       Indexed
     </label>
     <input type="text" class="field-desc" placeholder="description (optional)" />
@@ -795,18 +807,18 @@ function addCreateStoreField() {
   document.getElementById('cs-fields').appendChild(row);
 }
 
-function onIndexedChange(cb, idx) {
-  const row  = document.getElementById(`cs-field-${idx}`);
-  const desc = row.querySelector('.field-desc');
-  desc.disabled = cb.checked;
-  if (cb.checked) desc.value = '';
-  // Indexed fields cannot be embedding fields
+/** Only a single-value str field that is not indexed can be embedded. */
+function syncFieldRow(idx) {
+  const row     = document.getElementById(`cs-field-${idx}`);
   const embedCb = row.querySelector('.field-semantic');
-  if (cb.checked && embedCb.checked) {
+  const embeddable = row.querySelector('.field-type').value === 'str'
+    && !row.querySelector('.field-list').checked
+    && !row.querySelector('.field-indexed').checked;
+  if (!embeddable && embedCb.checked) {
     embedCb.checked = false;
     syncSemanticEnabled();
   }
-  embedCb.disabled = cb.checked;
+  embedCb.disabled = !embeddable;
 }
 
 function removeCreateStoreField(idx) {
@@ -814,19 +826,6 @@ function removeCreateStoreField(idx) {
   const wasEmbed = row?.querySelector('.field-semantic')?.checked;
   row?.remove();
   if (wasEmbed) syncSemanticEnabled();
-}
-
-function onFieldTypeChange(select, idx) {
-  const row    = document.getElementById(`cs-field-${idx}`);
-  const embedCb = row.querySelector('.field-semantic');
-  const isStr  = select.value === 'str';
-  if (!isStr && embedCb.checked) {
-    embedCb.checked = false;
-    syncSemanticEnabled();
-  }
-  // Only str fields are eligible for embedding; also respect indexed-disabled state
-  const indexed = row.querySelector('.field-indexed').checked;
-  embedCb.disabled = !isStr || indexed;
 }
 
 function onEmbedFieldToggle() {
@@ -895,20 +894,18 @@ async function submitCreateStore() {
   rows.forEach(row => {
     const name    = row.querySelector('.field-name').value.trim();
     const type    = row.querySelector('.field-type').value;
+    const list    = row.querySelector('.field-list').checked;
     const indexed = row.querySelector('.field-indexed').checked;
     const desc    = row.querySelector('.field-desc').value.trim();
     if (!name) return;
-    if (indexed) {
-      indices.push({ field: name, index_type: type });
-    } else {
-      const a = { name, attr_type: type };
-      if (desc) a.description = desc;
-      attributes.push(a);
-    }
+    const spec = indexed ? { field: name, index_type: type } : { name, attr_type: type };
+    if (list) spec.list = true;
+    if (desc) spec.description = desc;
+    (indexed ? indices : attributes).push(spec);
   });
 
-  if (indices.length > 5) {
-    toast('Max 5 indexed fields allowed', 'error');
+  if (indices.length > MAX_INDICES) {
+    toast(`Max ${MAX_INDICES} indexed fields allowed`, 'error');
     btn.disabled = false; btn.textContent = 'Create Store'; return;
   }
 
@@ -1005,15 +1002,26 @@ function showAddIndexModal(ns) {
     <div class="modal-section">
       <div class="form-group" style="margin-bottom:14px">
         <label>FIELD NAME</label>
-        <input type="text" id="ai-field" placeholder="e.g. status" style="max-width:280px" />
+        <input type="text" id="ai-field" placeholder="e.g. status" style="max-width:280px"
+               oninput="prefillAddIndex()" />
       </div>
-      <div class="form-group">
+      <div class="form-group" style="margin-bottom:14px">
         <label>INDEX TYPE</label>
         <select id="ai-type" style="max-width:160px">
           <option value="str">str</option>
           <option value="int">int</option>
           <option value="bool">bool</option>
         </select>
+      </div>
+      <div class="form-group" style="margin-bottom:14px">
+        <label class="radio-group" style="gap:8px">
+          <input type="checkbox" id="ai-list" />
+          List <span class="text-muted">— the field holds an array of up to ${MAX_LIST_VALUES} values, queried with CONTAINS</span>
+        </label>
+      </div>
+      <div class="form-group">
+        <label>DESCRIPTION <span class="text-muted">(optional)</span></label>
+        <input type="text" id="ai-desc" placeholder="short description" />
       </div>
       <p class="text-muted" style="margin-top:10px">
         A <code>field_build</code> job activates the index moments after you add it, so new
@@ -1028,13 +1036,28 @@ function showAddIndexModal(ns) {
   `);
 }
 
+/** A field already declared as an attribute starts with its declared type, so
+ *  that a list attribute is not indexed as a single-value field by accident. */
+function prefillAddIndex() {
+  const name = document.getElementById('ai-field').value.trim();
+  const attr = (state.selectedStore?.attributes ?? []).find(a => a.name === name);
+  if (!attr) return;
+  document.getElementById('ai-type').value   = attr.attr_type;
+  document.getElementById('ai-list').checked = !!attr.list;
+  document.getElementById('ai-desc').value   = attr.description ?? '';
+}
+
 async function submitAddIndex(ns) {
   const field = document.getElementById('ai-field').value.trim();
   const type  = document.getElementById('ai-type').value;
+  const desc  = document.getElementById('ai-desc').value.trim();
+  const spec  = { field, index_type: type };
+  if (document.getElementById('ai-list').checked) spec.list = true;
+  if (desc) spec.description = desc;
   if (!field) { toast('Field name is required', 'error'); return; }
 
   try {
-    const r = await Api.addIndex(ns, { field, index_type: type });
+    const r = await Api.addIndex(ns, spec);
     closeModal();
     toast(`Index on '${field}' added — job ${r?.job ?? 'field_build'} is building it`);
     await loadStores();
@@ -1113,7 +1136,13 @@ function addVectorIndexField() {
   document.getElementById('vec-fields').appendChild(row);
 }
 
-function showEditAttributeModal(ns, name, type, desc) {
+function showEditAttributeModal(ns, name) {
+  const s    = state.selectedStore;
+  const attr = (s?.attributes ?? []).find(a => a.name === name);
+  if (!attr) return;
+  const type = attr.attr_type;
+  const desc = attr.description ?? '';
+  const embedded = (s.embedding_fields ?? []).includes(name);
   openModal(`
     <div class="modal-title">Edit Attribute — ${esc(name)}</div>
     <div class="modal-section">
@@ -1128,6 +1157,12 @@ function showEditAttributeModal(ns, name, type, desc) {
           <option value="int"  ${type==='int'  ?'selected':''}>int</option>
           <option value="bool" ${type==='bool' ?'selected':''}>bool</option>
         </select>
+      </div>
+      <div class="form-group" style="margin-bottom:14px">
+        <label class="radio-group" style="gap:8px">
+          <input type="checkbox" id="attr-list" ${attr.list ? 'checked' : ''} ${embedded ? 'disabled' : ''} />
+          List <span class="text-muted">— ${embedded ? 'an embedded field cannot be a list' : 'the field holds an array of this type'}</span>
+        </label>
       </div>
       <div class="form-group">
         <label>DESCRIPTION <span class="text-muted">(optional)</span></label>
@@ -1159,7 +1194,10 @@ async function submitAddVectorIndex(ns) {
 async function submitUpdateAttribute(ns, name) {
   const type = document.getElementById('attr-type').value;
   const desc = document.getElementById('attr-desc').value.trim();
-  const op = { op: 'update_attribute', name, attr_type: type };
+  // The server sets `list` to what the request says, and to false when it says
+  // nothing: always send it, or an edit would turn a list field into a single value.
+  const list = document.getElementById('attr-list').checked;
+  const op = { op: 'update_attribute', name, attr_type: type, list };
   if (desc) op.description = desc;
   try {
     await Api.amendSchema(ns, op);
@@ -1597,7 +1635,7 @@ function renderQueryTab() {
   const sub = state.querySubTab;
   const indices = s.indices ?? [];
   const indexHint = indices.length
-    ? indices.map(i => `${i.field} (${i.index_type})`).join(', ')
+    ? indices.map(i => `${i.field} (${fieldTypeLabel(i.index_type, i.list)})`).join(', ')
     : 'No indices defined';
   const semanticTab = s.semantic_search_enabled
     ? `<button class="sub-tab-btn ${sub==='semantic'?'active':''}"
@@ -1618,7 +1656,11 @@ function renderQueryTab() {
     <div id="q-predicate" class="sub-panel ${sub==='predicate'?'active':''}">
       <p class="text-muted" style="margin-bottom:10px">
         Indexed fields: <strong>${esc(indexHint)}</strong><br>
-        Syntax: <code style="font-family:monospace">status = "active" AND age >= 18</code>
+        Syntax: <code style="font-family:monospace">status = "active" AND age >= 18</code><br>
+        List fields: <code style="font-family:monospace">skills CONTAINS "rust"</code>,
+        <code style="font-family:monospace">skills CONTAINS ANY ("rust", "go")</code>,
+        <code style="font-family:monospace">skills CONTAINS ALL ("rust", "go")</code>.
+        Documents with no value for a field: <code style="font-family:monospace">country IS MISSING</code>
       </p>
       <div class="form-row" style="margin-bottom:14px">
         <div class="form-group" style="flex:1">
@@ -4197,7 +4239,7 @@ function renderFieldOpsSection() {
   const rows = stores.map(s => {
     const ns = s.namespace;
     const indicesHtml = s.indices.map(ix =>
-      `<span class="badge badge-attr" style="margin-right:2px">${esc(ix.field)} <span style="opacity:.6">${esc(ix.index_type)}</span></span>`
+      `<span class="badge badge-attr" style="margin-right:2px">${esc(ix.field)} <span style="opacity:.6">${esc(fieldTypeLabel(ix.index_type, ix.list))}</span></span>`
     ).join('');
     return `
       <tr>
@@ -4348,7 +4390,7 @@ function showReindexDocFieldModal(ns) {
   const indices = store?.indices ?? [];
   if (!indices.length) { toast(`"${ns}" has no indexed fields`, 'error'); return; }
   const fieldOpts = indices.map(ix =>
-    `<option value="${esc(ix.field)}">${esc(ix.field)} (${esc(ix.index_type)})</option>`
+    `<option value="${esc(ix.field)}">${esc(ix.field)} (${esc(fieldTypeLabel(ix.index_type, ix.list))})</option>`
   ).join('');
   openModal(`
     <div class="modal-title">Reindex Field — ${esc(ns)}</div>
