@@ -1103,11 +1103,13 @@ async fn writes_racing_a_rebuild_lose_nothing() {
     }
 }
 
-/// Searches running while the partition is rebuilt never miss a document.
+/// Searches running while the partition is rebuilt never miss a document, nor
+/// the exact path one of the chunks it looks up by document: ranking by chunks,
+/// it scores as the search that reads every posting does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_search_during_a_rebuild_misses_nothing() {
     use crate::semantic_search::ProbeSettings;
-    use crate::semantic_search::service::{SemanticSearchConfig, search};
+    use crate::semantic_search::service::{SemanticSearchConfig, search, search_exact};
     let dir = TempDir::new().unwrap();
     let (db, want) = prepare(&dir, Scenario::Reassign).await;
     let live = want.len();
@@ -1118,6 +1120,7 @@ async fn a_search_during_a_rebuild_misses_nothing() {
         probe: ProbeSettings::fixed(4096),
         first_pass_sparse_search_top_k: 1000,
         top_k_results: 1000,
+        chunk_weight: 0.5,
         ..SemanticSearchConfig::default()
     };
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1126,16 +1129,25 @@ async fn a_search_during_a_rebuild_misses_nothing() {
         tokio::spawn(async move {
             let store = crate::semantic_search::vector_kv::DbVectorStore::new(&db, NS).await.unwrap();
             let q = chunk(0, 999);
+            let ids: Vec<Vec<u8>> = (0..live as u64).map(doc_id).collect();
             let mut searches = 0;
             loop {
                 let finished = done.load(std::sync::atomic::Ordering::Acquire);
-                let found = {
+                let (found, exact) = {
                     let _epoch = h.read_epoch().await;
                     let ivf = h.snapshot();
-                    search(&config, NS, &*ivf, std::slice::from_ref(&q), &q, &store, None::<fn(&[u8]) -> bool>, None)
+                    let found = search(&config, NS, &*ivf, std::slice::from_ref(&q), &q, &store, None::<fn(&[u8]) -> bool>, None)
                         .await
-                        .unwrap()
+                        .unwrap();
+                    let exact = search_exact(&config, NS, &*ivf, &q, &store, ids.clone(), None).await.unwrap();
+                    (found, exact)
                 };
+                let scores = |r: &[crate::semantic_search::index::vector_index::QueryResult]| {
+                    r.iter()
+                        .map(|r| (r.document_id.clone(), r.dot_product.to_bits()))
+                        .collect::<BTreeMap<_, _>>()
+                };
+                assert_eq!(scores(&found), scores(&exact), "search {searches}");
                 let docs: BTreeSet<Vec<u8>> = found.into_iter().map(|r| r.document_id).collect();
                 assert_eq!(docs.len(), live, "search {searches} found {} documents", docs.len());
                 searches += 1;

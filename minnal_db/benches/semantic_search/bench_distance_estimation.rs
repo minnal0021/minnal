@@ -345,6 +345,11 @@ impl VectorKvStore for BenchKvStore {
     async fn get_dense_entries_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, minnal_db::KVError> {
         Ok(doc_ids.iter().map(|id| self.dense_data.get(id).cloned()).collect())
     }
+    async fn get_doc_chunks_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<Vec<(u32, Vec<u8>)>>, minnal_db::KVError> {
+        // Only a search ranking by chunks calls this, and only on its exact path;
+        // these benches run neither.
+        Ok(vec![Vec::new(); doc_ids.len()])
+    }
     async fn scan_sparse_clusters_batch(&self, cluster_ids: &[u32]) -> Result<SparseScan, minnal_db::KVError> {
         Ok(SparseScan::from_clusters(
             cluster_ids.iter().filter_map(|id| self.sparse_data.get(id).map(|e| (*id, e))),

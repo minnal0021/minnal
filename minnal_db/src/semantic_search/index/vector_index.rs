@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 /// Returned by [`VectorKvStore::scan_sparse_cluster`].
 pub type ClusterEntries = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// One document's sparse entries: `(cluster_id, raw_rkyv_bytes)`, one per
+/// cluster holding any of its chunks.
+///
+/// Returned by [`VectorKvStore::get_doc_chunks_batch`].
+pub type DocChunkEntries = Vec<(u32, Vec<u8>)>;
+
 /// The sparse entries of several clusters, as
 /// [`VectorKvStore::scan_sparse_clusters_batch`] returns them: one
 /// `(cluster_id, doc_id_bytes, raw_rkyv_bytes)` per entry, in key order.
@@ -164,6 +170,16 @@ pub trait VectorKvStore {
     /// instead of one task per document.
     fn get_dense_entries_batch(&self, doc_ids: &[Vec<u8>]) -> impl std::future::Future<Output = Result<Vec<Option<Vec<u8>>>, crate::KVError>> + Send;
 
+    /// Fetch every sparse (chunk) entry of each document, by document rather
+    /// than by cluster: one [`DocChunkEntries`] per input doc ID, in the same
+    /// order, empty for a document with none.
+    ///
+    /// Call it inside the partition's routing epoch
+    /// ([`PartitionHandle::read_epoch`](crate::semantic_search::PartitionHandle::read_epoch)):
+    /// which clusters hold a document's chunks is read first and the chunks
+    /// second, and the epoch keeps a split from deleting them in between.
+    fn get_doc_chunks_batch(&self, doc_ids: &[Vec<u8>]) -> impl std::future::Future<Output = Result<Vec<DocChunkEntries>, crate::KVError>> + Send;
+
     /// Scan multiple IVF cluster prefixes in a single operation.
     ///
     /// Returns every probed entry as `(cluster_id, doc_id_bytes, raw_rkyv_bytes)`.
@@ -209,9 +225,12 @@ pub struct QueryResult {
     /// suffix after the 4-byte cluster prefix.  Decode into the concrete
     /// type with e.g. `u64::from_be_bytes(...)` or `Uuid::from_slice(...)`.
     pub document_id: Vec<u8>,
-    /// Estimated dot-product similarity to the query embedding.
+    /// The score results are ranked by: the whole document's estimated
+    /// dot-product similarity to the query embedding or, with a
+    /// `chunk_weight`, that averaged with its best chunk's.
     pub dot_product: f32,
-    /// Per-document error bound from the quantised vector index.
+    /// Error bound of the whole-document estimate. It does not cover the best
+    /// chunk's part of a score that has one.
     pub error_bound: f32,
 }
 

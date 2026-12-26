@@ -264,6 +264,7 @@ impl SemanticSearchContext {
                     "probe_strategy": search.probe_strategy,
                     "probe_ceiling": search.probe_ceiling,
                     "filter_strategy": search.filter_strategy,
+                    "chunk_weight": search.chunk_weight.0,
                 },
                 "maintenance": {
                     "target_posting_size": m.target_posting_size,

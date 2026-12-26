@@ -112,6 +112,7 @@ top_k = 50
 probe_strategy = "fixed"
 probe_ceiling = 512
 filter_strategy = "exact"
+chunk_weight = 0.25
 "#;
 
 /// The destructuring below names every field, with no `..`: a field added to
@@ -251,6 +252,7 @@ fn every_key_reaches_the_semantic_search_config() {
                 probe_strategy: ProbeStrategy::Fixed,
                 probe_ceiling: 512,
                 filter_strategy: FilterStrategy::Exact,
+                chunk_weight: Ratio(0.25),
             },
             maintenance: MaintenanceSettings {
                 target_posting_size: 256,

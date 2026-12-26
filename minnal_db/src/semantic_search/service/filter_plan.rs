@@ -29,6 +29,13 @@ use crate::semantic_search::index::vector_index::VectorKvStore;
 /// key and scoring it. Pass 2 costs the same per candidate.
 pub(crate) const EXACT_NS_PER_MATCH: f64 = 580.0;
 
+/// Further time the exact path spends per match when a `chunk_weight` makes it
+/// read and score the match's chunks. Pass 2 of an inline search does not pay
+/// it: Pass 1 has scored the chunks already. Fitted like the rest, on FiQA,
+/// whose documents have 3 chunks in 2 postings; profiles with 9.5 chunks in
+/// 4.5 postings took 2,200 ns.
+pub(crate) const EXACT_CHUNKS_NS_PER_MATCH: f64 = 1_550.0;
+
 /// Time the exact path spends whatever the matches.
 pub(crate) const EXACT_FIXED_NS: f64 = 220_000.0;
 
@@ -78,6 +85,9 @@ pub struct FilterPlanInput {
     pub max_probes: usize,
     /// Whether the search may read past `max_probes` (an adaptive probe).
     pub adaptive: bool,
+    /// Whether the exact path would read each match's chunks too (a
+    /// `chunk_weight` above 0).
+    pub reads_chunks: bool,
 }
 
 /// The path a filtered search starts on under the `auto` strategy.
@@ -88,20 +98,23 @@ pub struct FilterPlanInput {
 /// estimated cost. (The doc store applies the `exact` and `inline` strategies
 /// itself, keeping the first rule.)
 pub fn plan(input: &FilterPlanInput) -> FilterPath {
-    if input.matches <= input.target || exact_cost(input.matches) <= inline_cost(input) {
+    if input.matches <= input.target || exact_cost(input.matches, input.reads_chunks) <= inline_cost(input) {
         FilterPath::Exact
     } else {
         FilterPath::Inline
     }
 }
 
-/// Estimated nanoseconds the exact path takes for `matches` matches.
-fn exact_cost(matches: usize) -> f64 {
-    EXACT_FIXED_NS + pass2_cost(matches)
+/// Estimated nanoseconds the exact path takes for `matches` matches, reading
+/// their chunks as well when `reads_chunks`.
+fn exact_cost(matches: usize, reads_chunks: bool) -> f64 {
+    let chunks = if reads_chunks { matches as f64 * EXACT_CHUNKS_NS_PER_MATCH } else { 0.0 };
+    EXACT_FIXED_NS + pass2_cost(matches) + chunks
 }
 
 /// Estimated nanoseconds to read and score `n` whole-document codes by key:
-/// Pass 2 over `n` candidates, or the exact path less its fixed time.
+/// Pass 2 over `n` candidates, or the exact path less its fixed time and any
+/// chunks.
 fn pass2_cost(n: usize) -> f64 {
     n as f64 * EXACT_NS_PER_MATCH
 }
@@ -130,12 +143,13 @@ fn inline_cost(input: &FilterPlanInput) -> f64 {
 
 /// Between waves of an inline search that has read `entries_read` entries and
 /// found `found` of the `target` matches it wants: whether scoring all
-/// `matches` matches would now cost less than finishing inline, that is
+/// `matches` matches (with their chunks, if `reads_chunks`) would now cost less
+/// than finishing inline, that is
 /// reading on for the rest at the rate found so far and then Pass 2 over
 /// `target` of them. What was read, and the inline path's fixed time, are
 /// spent either way. Nothing found yet means
 /// no rate, and the rest may lie anywhere, so the exact path is taken.
-pub(super) fn exact_is_cheaper(matches: usize, target: usize, found: usize, entries_read: u64) -> bool {
+pub(super) fn exact_is_cheaper(matches: usize, target: usize, found: usize, entries_read: u64, reads_chunks: bool) -> bool {
     if found >= target {
         return false;
     }
@@ -143,7 +157,7 @@ pub(super) fn exact_is_cheaper(matches: usize, target: usize, found: usize, entr
         return true;
     }
     let to_read = (target - found) as f64 * entries_read as f64 / found as f64;
-    exact_cost(matches) < to_read * INLINE_NS_PER_ENTRY + pass2_cost(target)
+    exact_cost(matches, reads_chunks) < to_read * INLINE_NS_PER_ENTRY + pass2_cost(target)
 }
 
 /// The inline path of a search whose predicate `doc_filter` matches `matches`
@@ -194,6 +208,7 @@ mod tests {
             postings: 1_000,
             max_probes: 256,
             adaptive,
+            reads_chunks: false,
         }
     }
 
@@ -217,8 +232,8 @@ mod tests {
         assert!(first_inline > 0, "a match count just above the target takes the exact path");
         assert!(paths[first_inline..].iter().all(|&p| p == FilterPath::Inline), "one crossover");
         let m = 1_001 + 100 * first_inline;
-        assert!(exact_cost(m) > inline_cost(&input(m, true)));
-        assert!(exact_cost(m - 100) <= inline_cost(&input(m - 100, true)));
+        assert!(exact_cost(m, false) > inline_cost(&input(m, true)));
+        assert!(exact_cost(m - 100, false) <= inline_cost(&input(m - 100, true)));
     }
 
     /// A fixed probe never reads past its first wave, so its inline cost is
@@ -237,11 +252,38 @@ mod tests {
     /// does; otherwise the rate found decides.
     #[test]
     fn the_switch_follows_the_measured_rate() {
-        assert!(exact_is_cheaper(5_000, 1_000, 0, 25_000));
-        assert!(!exact_is_cheaper(5_000, 1_000, 1_000, 25_000));
+        assert!(exact_is_cheaper(5_000, 1_000, 0, 25_000, false));
+        assert!(!exact_is_cheaper(5_000, 1_000, 1_000, 25_000, false));
         // 50 of 1,000 found in 25,600 entries: ~486,000 more to read.
-        assert!(exact_is_cheaper(3_000, 1_000, 50, 25_600));
+        assert!(exact_is_cheaper(3_000, 1_000, 50, 25_600, false));
         // 900 found in 25,600 entries: ~2,800 more to read.
-        assert!(!exact_is_cheaper(3_000, 1_000, 900, 25_600));
+        assert!(!exact_is_cheaper(3_000, 1_000, 900, 25_600, false));
+    }
+    /// Reading the matches' chunks makes the exact path dearer and leaves the
+    /// inline one as it was, so the plan turns to the index at fewer matches,
+    /// before the search and between waves. At most `target` matches are still
+    /// all scored.
+    #[test]
+    fn reading_chunks_moves_the_crossover_to_fewer_matches() {
+        let first_inline = |reads_chunks| {
+            (1_001..=100_000)
+                .step_by(100)
+                .find(|&m| {
+                    plan(&FilterPlanInput {
+                        reads_chunks,
+                        ..input(m, true)
+                    }) == FilterPath::Inline
+                })
+                .expect("inline somewhere")
+        };
+        assert!(first_inline(true) < first_inline(false));
+        let few = FilterPlanInput {
+            reads_chunks: true,
+            ..input(1_000, true)
+        };
+        assert_eq!(plan(&few), FilterPath::Exact);
+        // 500 of 1,000 found in 25,600 entries: ~25,600 more to read (~1.3 ms).
+        assert!(exact_is_cheaper(2_500, 1_000, 500, 25_600, false));
+        assert!(!exact_is_cheaper(2_500, 1_000, 500, 25_600, true));
     }
 }

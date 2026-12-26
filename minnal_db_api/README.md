@@ -564,6 +564,7 @@ curl -X POST http://localhost:8080/stores \
 | `search.max_probes`, `min_probes`, `first_pass_top_k`, `top_k` | 256, 1, 1000, 100 | yes, with `update_vector_search` |
 | `search.probe_strategy`, `probe_ceiling` | `adaptive`, 4096 | yes, with `update_vector_search` |
 | `search.filter_strategy` | `auto` | yes, with `update_vector_search` |
+| `search.chunk_weight` | 0 | yes, with `update_vector_search` |
 | `maintenance.*` | see the architecture doc | yes, with `update_vector_search` |
 
 Wider chunk codes make the first search pass rank its candidates better and
@@ -716,9 +717,10 @@ curl -X PATCH http://localhost:8080/stores/users/schema \
 nearest this many), `min_probes` (a floor for requests that lower `max_probes`),
 `first_pass_top_k`, `top_k`, `probe_strategy` (`adaptive`: read on past
 `max_probes` until the first pass has `first_pass_top_k` documents; `fixed`:
-stop there), `probe_ceiling` (the most postings an adaptive search reads) and
+stop there), `probe_ceiling` (the most postings an adaptive search reads),
 `filter_strategy` (how a filtered search applies its predicate: `auto`,
-`exact` or `inline`, below);
+`exact` or `inline`, below) and `chunk_weight` (the share of the final score
+that comes from a document's best chunk, 0 to 1);
 `maintenance` accepts `target_posting_size`, `reassign_range`, `merge_ratio`,
 `skip_uncertain_moves`, `split_samples`, `split_init_trials`, `split_max_iters`
 and `split_lambda_factor`. What each one does, its default and its allowed range
@@ -992,6 +994,7 @@ Embed `query` and return the top-k most similar documents.
 | `first_pass_top_k` | integer | no | Candidates the first pass hands to the second, `top_k` to 10,000 (default: the store's) |
 | `probe_strategy` | string | no | `"adaptive"` reads on past `max_probes` until the first pass has `first_pass_top_k` documents; `"fixed"` stops at `max_probes` (default: the store's, `adaptive` unless set) |
 | `probe_ceiling` | integer | no | The most postings an adaptive search reads, `max_probes` to 4,096 (default: the store's) |
+| `chunk_weight` | number | no | Share of the final score that comes from a document's best chunk, 0 to 1; 0 ranks by the whole document alone (default: the store's `search.chunk_weight`, 0 unless set) |
 | `page_size` | integer | no | Page size (default: 20). Also accepts `limit` as a query-param alias; `page_size` wins if both are given. |
 | `page_no` | integer | no | 1-based page number (default: 1) |
 
@@ -1024,8 +1027,8 @@ Response — ranked highest-similarity first, plus the pagination envelope:
 | Field | Meaning |
 |-------|---------|
 | `id` | Document key, serialised according to the namespace's `key_type` |
-| `dot_product` | Estimated cosine similarity to the query (higher = more similar) |
-| `error_bound` | Theoretical max deviation of the estimate from the true dot product |
+| `dot_product` | The score results are ranked by: the document's estimated cosine similarity to the query (higher = more similar), averaged with its best chunk's when `chunk_weight` is above 0 |
+| `error_bound` | Theoretical max deviation of the whole-document estimate from the true dot product; it does not cover the best chunk's part of the score |
 | `document` | The stored document (never `null` — orphaned index entries are filtered out) |
 | `probe` | How far the search read the index (below) |
 
@@ -1066,6 +1069,7 @@ eligible. The predicate uses the same [syntax](#predicate-syntax) as
 | `first_pass_top_k` | integer | no | Candidates the first pass hands to the second, `top_k` to 10,000 (default: the store's) |
 | `probe_strategy` | string | no | `"adaptive"` reads on past `max_probes` until the first pass has `first_pass_top_k` documents; `"fixed"` stops at `max_probes` (default: the store's, `adaptive` unless set) |
 | `probe_ceiling` | integer | no | The most postings an adaptive search reads, `max_probes` to 4,096 (default: the store's) |
+| `chunk_weight` | number | no | Share of the final score that comes from a document's best chunk, 0 to 1; 0 ranks by the whole document alone (default: the store's `search.chunk_weight`, 0 unless set) |
 | `filter_strategy` | string | no | `"auto"` chooses by estimated cost, `"exact"` scores every match, `"inline"` searches the index (default: the store's, `auto` unless set) |
 | `page_size` | integer | no | Page size (default: 20). `limit` query param is an alias. |
 | `page_no` | integer | no | 1-based page number (default: 1) |
@@ -1311,7 +1315,7 @@ Requires `semantic_search_enabled = true` and `value_type = str` on the KV store
 |-------|------|----------|-------------|
 | `query` | string | yes | Query text to embed and search |
 | `top_k` | integer | no | Maximum number of candidates to return (default: the store's `search.top_k`) |
-| `max_probes`, `min_probes`, `first_pass_top_k`, `probe_strategy`, `probe_ceiling` | | no | As for [document stores](#post-storesnssemantic-search) |
+| `max_probes`, `min_probes`, `first_pass_top_k`, `probe_strategy`, `probe_ceiling`, `chunk_weight` | | no | As for [document stores](#post-storesnssemantic-search) |
 | `page_size` | integer | no | Page size (default: 20). Also accepts `limit` as an alias (query param); `page_size` wins if both are given. |
 | `page_no` | integer | no | 1-based page number (default: 1) |
 
@@ -1344,8 +1348,8 @@ Response:
 | Field | Meaning |
 |-------|---------|
 | `key` | The key, serialised as a JSON string or number according to `key_type` |
-| `dot_product` | Estimated cosine similarity (higher = more similar) |
-| `error_bound` | Theoretical max deviation of the estimate from the true dot product |
+| `dot_product` | The score results are ranked by, as for [document stores](#post-storesnssemantic-search) |
+| `error_bound` | Theoretical max deviation of the whole-document estimate from the true dot product |
 | `value` | The stored value. Keys deleted since they were indexed are left out of the results. |
 | `probe` | How far the search read the index, as for [document stores](#post-storesnssemantic-search) |
 
@@ -2681,7 +2685,7 @@ Each posting has:
 | `posting_id`, `centre_id` | The posting, and the centre its new codes are encoded against |
 | `distance` | Euclidean distance from the query to the posting's routing centroid: what probing ranks by |
 | `documents` | Documents with chunks in the posting, each scored once |
-| `max`, `min` | The highest and lowest document score in the posting, each as `{dot_product, pass2, in_results, id}`; `null` for an empty posting. `pass2` is that document's Pass-2 score, its whole-document code against the query: what search results are ranked by. `in_results` says whether the baseline search returns it |
+| `max`, `min` | The highest and lowest document score in the posting, each as `{dot_product, pass2, in_results, id}`; `null` for an empty posting. `pass2` is that document's Pass-2 score, what search results are ranked by: its whole-document code against the query, averaged with its best chunk's score when the store's `chunk_weight` is above 0. `in_results` says whether the baseline search returns it |
 
 Two postings just past where the search stops, in a 611-posting store that
 searches 256, compared against a search for 1,000 results:

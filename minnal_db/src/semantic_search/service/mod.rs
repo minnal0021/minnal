@@ -4,6 +4,7 @@
 //! This module contains only higher-level logic: quantisation, cluster
 //! probing, and result ranking.  Raw text is forwarded to the service as-is.
 
+mod best_chunk;
 mod doc_filter;
 pub(crate) mod embedding_service;
 mod exact;
@@ -18,6 +19,7 @@ pub use filter_plan::{FilterPath, FilterPlanInput, search_filtered_with_report};
 #[cfg(all(test, feature = "doc-store"))]
 pub(crate) use pass1::CHECK_BATCH;
 
+use best_chunk::{BestChunks, best_chunks};
 use pass1::{Pass1Entry, Pass1Scorer};
 use pass2::{DenseScorer, TopK};
 pub use probe_waves::ProbeReport;
@@ -141,6 +143,11 @@ pub struct SemanticSearchConfig {
     /// Default: 1000.
     pub first_pass_sparse_search_top_k: usize,
 
+    /// Share of a result's final score taken from its best-matching chunk, 0 to
+    /// 1; the rest is its whole-document score. Default: 0, the whole document
+    /// alone.
+    pub chunk_weight: f32,
+
     /// Time-to-live for cached query embeddings in the system-wide
     /// `system_qemb_cache` namespace. Stale entries are evicted automatically by
     /// the TTL worker once this duration elapses. Default: 1 day.
@@ -163,6 +170,13 @@ pub struct SemanticSearchConfig {
     pub embedding_connect_timeout: std::time::Duration,
 }
 
+impl SemanticSearchConfig {
+    /// Whether the final ranking takes in each document's best chunk.
+    pub(crate) fn ranks_by_chunks(&self) -> bool {
+        self.chunk_weight > 0.0
+    }
+}
+
 impl Default for SemanticSearchConfig {
     fn default() -> Self {
         use crate::defaults;
@@ -177,6 +191,7 @@ impl Default for SemanticSearchConfig {
             window_size: defaults::schema_vector_index::WINDOW_SIZE as usize,
             sliding_size: defaults::schema_vector_index::SLIDING_SIZE as usize,
             first_pass_sparse_search_top_k: defaults::semantic_search::search_defaults::FIRST_PASS_TOP_K as usize,
+            chunk_weight: defaults::semantic_search::search_defaults::CHUNK_WEIGHT as f32,
             query_embedding_cache_ttl: defaults::semantic_search::QUERY_EMBEDDING_CACHE_TTL,
             partition_history_ttl: defaults::semantic_search::PARTITION_HISTORY_TTL,
             embedding_request_timeout: defaults::semantic_search::EMBEDDING_REQUEST_TIMEOUT,
@@ -334,9 +349,11 @@ pub struct PostingDocScore {
     pub document_id: Vec<u8>,
     /// `max_j ⟨q, d_j⟩` over the document's chunks in the posting.
     pub dot_product: f32,
-    /// The document's Pass-2 score: its whole-document code against the
-    /// query, what a search ranks its results by. `None` when the document has
-    /// no usable dense entry.
+    /// The document's Pass-2 score, what a search ranks its results by: its
+    /// whole-document code against the query, averaged with its best chunk's
+    /// score under a `chunk_weight`. The best of all its chunks, where a search
+    /// knows only those in the postings it read. `None` when the document has no
+    /// usable dense entry.
     pub pass2: Option<f32>,
     /// Whether a normal search of the same query returns the document (see
     /// [`SearchBaseline`]). `None` when no search was compared: from
@@ -498,16 +515,23 @@ where
     reported.sort_unstable();
     reported.dedup();
     let dense_raw = kv_store.get_dense_entries_batch(&reported).await?;
+    let chunks = if config.ranks_by_chunks() {
+        kv_store.get_doc_chunks_batch(&reported).await?
+    } else {
+        Vec::new()
+    };
     let pass2: HashMap<Vec<u8>, f32> = {
         let _permit = SCORING_GATE.acquire().await.expect("SCORING_GATE is never closed");
+        let best = config.ranks_by_chunks().then(|| best_chunks(config, &scorer, &reported, &chunks));
         let scorer = DenseScorer::new(namespace, config.number_of_bits_for_dense_quantisation, query, rotated[0].clone());
         let mut words_buf = Vec::new();
         reported
             .iter()
             .zip(&dense_raw)
-            .filter_map(|(doc_id, raw)| {
-                let (dot, _) = scorer.score(doc_id, raw.as_ref()?, &mut words_buf)?;
-                Some((doc_id.clone(), dot))
+            .enumerate()
+            .filter_map(|(i, (doc_id, raw))| {
+                let (whole, _) = scorer.score(doc_id, raw.as_ref()?, &mut words_buf)?;
+                Some((doc_id.clone(), best.as_ref().map_or(whole, |b| b.blend(i, whole))))
             })
             .collect()
     };
@@ -580,7 +604,11 @@ where
 ///    the document's whole-text dense vector). Whole-document codes are encoded
 ///    against the zero centre, so one estimator scores every document and no
 ///    centroid is read.
-/// 3. Sort descending by score and return the top `top_k` entries.
+/// 3. With a `chunk_weight` in `config`, average that score with the document's
+///    best chunk's from Pass 1 (`S(q, d)` over the number of query vectors). Only
+///    chunks in the postings read count, so the exact path, which reads them all,
+///    can score a document a little higher.
+/// 4. Sort descending by score and return the top `top_k` entries.
 ///
 /// # Query inputs
 ///
@@ -721,7 +749,7 @@ where
         Some((test, matches)) => (Some(test), matches),
         None => (None, None),
     };
-    let mut waves = Waves::new(layout, query_sparse_embeddings, config.probe, target).with_exact_switch(exact_switch);
+    let mut waves = Waves::new(layout, query_sparse_embeddings, config.probe, target).with_exact_switch(exact_switch, config.ranks_by_chunks());
     let mut postings = waves.first(doc_filter.is_none());
     debug!("ANN search: probing {} cluster(s) (sparse pass)", postings.len());
 
@@ -766,7 +794,11 @@ where
     }
     // Keep the best first_pass_sparse_search_top_k candidates; the scanned
     // entries are freed with `found` (a few large buffers, not two per entry).
-    let dense_doc_ids = found.into_best(target);
+    let (dense_doc_ids, sparse_scores): (Vec<Vec<u8>>, Vec<f32>) = found.into_best(target).into_iter().unzip();
+    let best = config.ranks_by_chunks().then(|| {
+        let n_query = query_sparse_embeddings.len() as f32;
+        BestChunks::new(config.chunk_weight, sparse_scores.into_iter().map(|s| Some(s / n_query)).collect())
+    });
 
     debug!("ANN search: {} sparse candidates after pass 1", dense_doc_ids.len());
 
@@ -793,7 +825,7 @@ where
         rotated_dense,
     );
     let mut top = TopK::new(top_k_limit);
-    top.extend(scorer.score_all(dense_doc_ids, dense_raw));
+    top.extend(scorer.score_all(dense_doc_ids, dense_raw, best.as_ref()));
 
     debug!("ANN search: returning top {} results", top.len());
 
@@ -890,7 +922,7 @@ mod tests {
     use super::*;
     use crate::semantic_search::cluster::ZERO_CENTRE;
     use crate::semantic_search::index::distance_estimator::MultiBitQuanDotProductEstimator;
-    use crate::semantic_search::index::vector_index::{ClusterEntries, SparseScan};
+    use crate::semantic_search::index::vector_index::{ClusterEntries, DocChunkEntries, SparseScan};
 
     /// Sixteen 768-d unit centroids for the fixture embeddings: eight leaning
     /// towards the fixture document (as a fitted centre near it would), eight
@@ -1724,6 +1756,9 @@ mod tests {
         async fn get_dense_entries_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, crate::KVError> {
             Ok(vec![None; doc_ids.len()])
         }
+        async fn get_doc_chunks_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<DocChunkEntries>, crate::KVError> {
+            Ok(vec![Vec::new(); doc_ids.len()])
+        }
         async fn scan_sparse_clusters_batch(&self, _cluster_ids: &[u32]) -> Result<SparseScan, crate::KVError> {
             Ok(SparseScan::default())
         }
@@ -1871,6 +1906,13 @@ mod tests {
         async fn get_dense_entries_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, crate::KVError> {
             Ok(doc_ids.iter().map(|id| self.dense_data.get(id).cloned()).collect())
         }
+        async fn get_doc_chunks_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<DocChunkEntries>, crate::KVError> {
+            let of = |id: &Vec<u8>| {
+                let entries = self.sparse_data.iter().flat_map(|(&c, es)| es.iter().map(move |(d, raw)| (c, d, raw)));
+                entries.filter(|(_, d, _)| *d == id).map(|(c, _, raw)| (c, raw.clone())).collect()
+            };
+            Ok(doc_ids.iter().map(of).collect())
+        }
         async fn scan_sparse_clusters_batch(&self, cluster_ids: &[u32]) -> Result<SparseScan, crate::KVError> {
             Ok(SparseScan::from_clusters(
                 cluster_ids.iter().filter_map(|id| self.sparse_data.get(id).map(|entries| (*id, entries))),
@@ -1907,6 +1949,9 @@ mod tests {
             } else {
                 Err(crate::KVError::Io(std::io::Error::other("dense read failed")))
             }
+        }
+        async fn get_doc_chunks_batch(&self, doc_ids: &[Vec<u8>]) -> Result<Vec<DocChunkEntries>, crate::KVError> {
+            self.inner.get_doc_chunks_batch(doc_ids).await
         }
         async fn scan_sparse_clusters_batch(&self, cluster_ids: &[u32]) -> Result<SparseScan, crate::KVError> {
             if self.fail_sparse {

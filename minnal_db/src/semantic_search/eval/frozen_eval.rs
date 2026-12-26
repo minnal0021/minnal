@@ -42,6 +42,8 @@
 //! counters after every batch. `MINNAL_BENCH_PASS1_BITS` (1 | 2 | 4) sets the
 //! namespace's Pass-1 code width; the report adds where maintenance placed the
 //! chunks (*Placement*), after growing and, with a rebuild, after it.
+//! `MINNAL_BENCH_CHUNK_WEIGHT` (0) is the share of the final score taken from a
+//! document's best chunk (`best-chunk-ranking-study.md`).
 //! `MINNAL_BENCH_ADAPTIVE=1` then compares fixed and adaptive probes on the
 //! same index, with and without a predicate ([`adaptive`]).
 //! `MINNAL_BENCH_INLINE_COST=1` measures what an inline filtered search spends
@@ -613,6 +615,7 @@ async fn eval_frozen() {
         model_name: model.clone(),
         embedding_service_url: std::env::var("MINNAL_EMBED_URL").unwrap_or_else(|_| SemanticSearchConfig::default().embedding_service_url),
         pass1_bits: env_or("MINNAL_BENCH_PASS1_BITS", "1").parse().unwrap(),
+        chunk_weight: env_or("MINNAL_BENCH_CHUNK_WEIGHT", "0").parse().unwrap(),
         ..SemanticSearchConfig::default()
     });
     let dataset_dir = beir_root.join(&dataset);

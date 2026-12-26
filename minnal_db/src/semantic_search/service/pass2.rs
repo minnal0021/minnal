@@ -12,6 +12,7 @@ use std::collections::BinaryHeap;
 use log::{error, warn};
 use rayon::prelude::*;
 
+use super::best_chunk::BestChunks;
 use super::doc_id_hex;
 use crate::semantic_search::cluster::ZERO_CENTRE;
 use crate::semantic_search::index::distance_estimator::MultiBitQuanDotProductEstimator;
@@ -21,7 +22,8 @@ use crate::semantic_search::index::vector_index::{QuantisationStyle, QueryResult
 /// the reason given at [`MIN_ONE_BIT_ENTRIES_PER_TASK`](super::MIN_ONE_BIT_ENTRIES_PER_TASK).
 const MIN_CANDIDATES_PER_TASK: usize = 64;
 
-/// A scored document, ordered by its Pass-2 score.
+/// A scored document, ordered by its final score: its whole-document score,
+/// averaged with its best chunk's under a `chunk_weight`.
 pub(super) struct HeapEntry {
     dot_product: f32,
     error_bound: f32,
@@ -139,21 +141,23 @@ impl<'a> DenseScorer<'a> {
 
     /// Score every document of `doc_ids` against its entry in `raw` (the
     /// same order; `None` for a document with no dense entry, which is
-    /// skipped), in parallel on the rayon pool. Call it holding a
-    /// `SCORING_GATE` permit.
+    /// skipped), in parallel on the rayon pool. With `best_chunks` (in
+    /// `doc_ids`' order), each score is averaged with the document's best
+    /// chunk's. Call it holding a `SCORING_GATE` permit.
     ///
     /// Entries are read zero-copy from their rkyv archive (packed words copied
     /// into a per-worker buffer), and ids are moved, not cloned, into the
     /// results.
-    pub(super) fn score_all(&self, doc_ids: Vec<Vec<u8>>, raw: Vec<Option<Vec<u8>>>) -> Vec<HeapEntry> {
+    pub(super) fn score_all(&self, doc_ids: Vec<Vec<u8>>, raw: Vec<Option<Vec<u8>>>, best_chunks: Option<&BestChunks>) -> Vec<HeapEntry> {
         doc_ids
             .into_par_iter()
             .zip(raw.into_par_iter())
+            .enumerate()
             .with_min_len(MIN_CANDIDATES_PER_TASK)
-            .map_init(Vec::<u64>::new, |words_buf, (document_id, raw_bytes)| {
-                let (dot_product, error_bound) = self.score(&document_id, &raw_bytes?, words_buf)?;
+            .map_init(Vec::<u64>::new, |words_buf, (i, (document_id, raw_bytes))| {
+                let (whole, error_bound) = self.score(&document_id, &raw_bytes?, words_buf)?;
                 Some(HeapEntry {
-                    dot_product,
+                    dot_product: best_chunks.map_or(whole, |b| b.blend(i, whole)),
                     error_bound,
                     document_id,
                 })

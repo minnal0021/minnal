@@ -580,6 +580,31 @@ async fn a_selective_predicate_finds_every_match_whatever_postings_are_read() {
     let probe = page.search.unwrap().probe.unwrap();
     assert_eq!((probe.adaptive, probe.postings_read, probe.waves), (false, 1, 1));
 
+    // Ranking by chunks, asked for by one request: a document an inline search
+    // returns after reading every posting has the score the exact path gives
+    // it, which is not its whole-document score. (The inline search's first
+    // pass keeps four of the five matches, so it can return a different four.)
+    let mut by_chunks = Vec::new();
+    for spec in [one_posting, inline] {
+        let spec = SearchSpec {
+            chunk_weight: Some(crate::doc_store::schema::vector_settings::Ratio(0.5)),
+            max_probes: Some(4096),
+            probe_ceiling: Some(4096),
+            ..spec
+        };
+        let page = store
+            .search_semantic_filtered("g", "Doc one", "tag = 'a'", &spec, Pagination::new(1, 100))
+            .await
+            .unwrap();
+        let scores: std::collections::BTreeMap<_, _> = page.results.iter().map(|r| (r.document_id.clone(), r.dot_product)).collect();
+        by_chunks.push((page.search.unwrap().filter.unwrap().path, scores));
+    }
+    let (every, some) = (&by_chunks[0], &by_chunks[1]);
+    assert_eq!((every.0, every.1.len()), (FilterPath::Exact, 5));
+    assert_eq!((some.0, some.1.len()), (FilterPath::Inline, 4));
+    assert!(some.1.iter().all(|(id, score)| every.1[id] == *score), "{by_chunks:?}");
+    assert!(exact.results.iter().any(|r| every.1[&r.document_id] != r.dot_product), "the chunks count");
+
     let none = store
         .search_semantic_filtered("g", "Doc one", "tag = 'zzz'", &SearchSpec::default(), Pagination::new(1, 100))
         .await

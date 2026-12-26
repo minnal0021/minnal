@@ -521,6 +521,7 @@ settings:
 | Constant | Value | What it is |
 |---|---:|---|
 | `EXACT_NS_PER_MATCH` | 580 ns | reading and scoring one whole-document code (also Pass 2's cost per candidate) |
+| `EXACT_CHUNKS_NS_PER_MATCH` | 1,550 ns | reading and scoring one match's chunks, only with a `chunk_weight` |
 | `EXACT_FIXED_NS` | 0.22 ms | the exact path's time whatever the matches |
 | `INLINE_NS_PER_ENTRY` | 50 ns | Pass 1's time per entry read |
 | `INLINE_FIXED_NS` | 0.83 ms | ranking postings and starting the reads |
@@ -535,6 +536,14 @@ So for a predicate with `|M|` matches:
 
 - exact costs `0.22 ms + 580 ns × |M|`;
 - inline costs `0.83 ms + 50 ns × max(first wave, T × E ÷ |M|) + 580 ns × T`.
+
+The search setting `chunk_weight` changes the first of these. Above 0, the
+final score also counts each document's best chunk. The inline path has scored
+the chunks by then, but the exact path must read them, so each match costs it
+580 + 1,550 ns. The chunk part grows with the number of chunks: it was fitted
+on FiQA, with 3 per document, and measured 2,200 ns on profiles with 9.5
+(`best-chunk-ranking-study.md`). The examples below are at the default weight,
+0.
 
 The planner picks the cheaper, after one rule that needs no model: with
 `|M| ≤ T` it always takes the exact path, as Part 1 already does.

@@ -63,6 +63,8 @@ pub(super) struct Waves<'a, L: IvfLayout + ?Sized> {
     /// With a predicate matching this many documents: stop reading once
     /// scoring them all would cost less than reading on (`filter_plan`).
     exact_switch: Option<usize>,
+    /// Whether scoring them would read their chunks too, which costs more.
+    exact_reads_chunks: bool,
     /// Whether the waves stopped for that reason.
     switched: bool,
     /// The postings a fixed probe reads, when the first wave read more than
@@ -85,6 +87,7 @@ impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
             entries_read: 0,
             waves: 0,
             exact_switch: None,
+            exact_reads_chunks: false,
             switched: false,
             fixed: None,
         }
@@ -93,8 +96,10 @@ impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
     /// Stop reading, and report [`switched`](Self::switched), once scoring all
     /// `matches` documents of the search's predicate would cost less than
     /// reading on for the rest of the target at the rate found so far.
-    pub(super) fn with_exact_switch(mut self, matches: Option<usize>) -> Self {
+    /// `reads_chunks`: the exact path would read each match's chunks as well.
+    pub(super) fn with_exact_switch(mut self, matches: Option<usize>, reads_chunks: bool) -> Self {
         self.exact_switch = matches;
+        self.exact_reads_chunks = reads_chunks;
         self
     }
 
@@ -173,7 +178,7 @@ impl<'a, L: IvfLayout + ?Sized> Waves<'a, L> {
             return None;
         }
         if let Some(matches) = self.exact_switch
-            && super::filter_plan::exact_is_cheaper(matches, self.target, found, self.entries_read)
+            && super::filter_plan::exact_is_cheaper(matches, self.target, found, self.entries_read, self.exact_reads_chunks)
         {
             self.switched = true;
             return None;
@@ -328,15 +333,15 @@ impl Found {
         }
     }
 
-    /// The ids of the best `k` documents, in no particular order: protected
-    /// documents first, then by their sparse score `S(q, d)`. Pass 2 re-scores
+    /// The best `k` documents, each id with its sparse score, in no particular
+    /// order: protected documents first, then by their sparse score `S(q, d)`. Pass 2 re-scores
     /// and ranks them, so an O(n) partition is enough (a full sort of every
     /// probed document was about 4 ms on a 57k-document corpus).
     ///
     /// The protected documents are those a fixed probe would have found, and
     /// a search reads past those postings only when they hold fewer than `k`
     /// documents, so every one of them is kept whenever any other document is.
-    pub(super) fn into_best(self, k: usize) -> Vec<Vec<u8>> {
+    pub(super) fn into_best(self, k: usize) -> Vec<(Vec<u8>, f32)> {
         match self {
             Self::Nothing => Vec::new(),
             Self::OneWave { scan, docs, protected } => {
@@ -350,13 +355,13 @@ impl Found {
                 keep_best(&mut ranked, k, |d| (d.1, d.2));
                 ranked
                     .iter()
-                    .map(|&(entry, _, _)| scan.get(entry as usize).map_or_else(Vec::new, |(_, doc_id, _)| doc_id.to_vec()))
+                    .filter_map(|&(entry, _, score)| scan.get(entry as usize).map(|(_, doc_id, _)| (doc_id.to_vec(), score)))
                     .collect()
             }
             Self::Waves { docs } => {
                 let mut ranked: Vec<(Vec<u8>, bool, f32)> = docs.into_iter().map(|(id, doc)| (id, doc.protected, maxsim_score(&doc.maxes))).collect();
                 keep_best(&mut ranked, k, |d| (d.1, d.2));
-                ranked.into_iter().map(|(id, _, _)| id).collect()
+                ranked.into_iter().map(|(id, _, score)| (id, score)).collect()
             }
         }
     }

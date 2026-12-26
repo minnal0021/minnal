@@ -288,6 +288,12 @@ pub mod semantic_search {
         /// always scores every match; `"inline"` always reads the index
         /// (unless the matches number at most `first_pass_top_k`).
         pub const FILTER_STRATEGY: &str = "auto";
+        /// `chunk_weight`: the share of a result's final score that comes from
+        /// its best-matching chunk; the rest comes from its whole-document
+        /// code. 0 ranks by the whole document alone. Off by default: 0.5
+        /// ranked long profiles better, but not scientific abstracts, and
+        /// short answers slightly worse (`best-chunk-ranking-study.md`).
+        pub const CHUNK_WEIGHT: f64 = 0.0;
     }
 }
 

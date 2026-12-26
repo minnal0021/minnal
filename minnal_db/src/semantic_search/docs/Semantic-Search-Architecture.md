@@ -128,7 +128,7 @@ The rest of the answer is the document's chunks. minnal splits the text into sen
 
 The codes are stored in the **sparse namespace** (`{ns}_sparse_vector`) under keys `posting_id (4 bytes, big-endian) ‖ doc_id`, so all of a posting's chunks sit together and are read with one prefix scan. The width is chosen when semantic search is enabled and fixed after that. Wider codes place chunks in the right posting more often and give Pass 1 a better candidate list, at a cost in search latency and storage ([§3.6](#36-parameters), *Choosing a Pass-1 width*).
 
-A third namespace, **`{ns}_sparse_vector_meta`**, records which postings hold each document's chunks, and how many. Deletes and updates use it to find the document's old chunk keys, and each posting's size is counted from it when the partition loads. Search never reads it.
+A third namespace, **`{ns}_sparse_vector_meta`**, records which postings hold each document's chunks, and how many. Deletes and updates use it to find the document's old chunk keys, and each posting's size is counted from it when the partition loads. A search reads it only to score the chunks of documents it did not find through a posting (*Ranking by the best chunk*, §4).
 
 ### The `VectorIndex` struct
 
@@ -368,6 +368,7 @@ The settings fall into three groups: how large postings are (`target_posting_siz
 | `search.probe_strategy` | `adaptive` | `adaptive`, `fixed` | Whether Pass 1 reads on past `max_probes` until it has `first_pass_top_k` documents |
 | `search.probe_ceiling` | 4,096 | `max_probes`–4,096 | The most postings an adaptive search reads |
 | `search.filter_strategy` | `auto` | `auto`, `exact`, `inline` | How a filtered search applies its predicate (*Predicate filtering*) |
+| `search.chunk_weight` | 0 | 0–1 | The share of a result's final score that comes from its best chunk (*Ranking by the best chunk*) |
 
 The `split_*` settings are the values of SPFresh's reference implementation (SPTAG); at the default target a posting being split holds far fewer than 1,000 chunks, so every chunk takes part in every iteration. Two server-only settings sit under `[semantic_search.maintenance]`: `threads` (default 2, 1–64: stores maintained at once) and `rebuild_threads` (default 2, 1 or 2: a rebuild's k-means threads).
 
@@ -485,7 +486,7 @@ Pass 2 only needs the candidates. It fetches their whole-document codes by docum
 5. **Group by document.** A document's chunks can sit in several of the postings read. Pass 1 sorts the kept entries by document id and gives each document its best score (*ColBERT MaxSim*, below), then releases its permit.
 6. **Read on, if short.** With an adaptive probe, if fewer than `first_pass_top_k` documents were found, Pass 1 reads the next-nearest postings and repeats steps 3 to 5 for them (*Reading on*, below).
 7. **Keep the best.** Pass 1 keeps `first_pass_top_k` documents, in no particular order, since Pass 2 reorders them, and drops the scanned data. Those with an entry in the `max_probes` nearest postings are kept first, then the best of the rest by Pass 1's score: a search that read further keeps every document a fixed probe would have handed to Pass 2, so reading on never makes its results worse by Pass 2's score.
-8. **Rescore the candidates.** Pass 2 fetches every candidate's whole-document code in one batch read. Holding a permit again, it scores each against `q` in parallel and returns the best `top_k`, best first.
+8. **Rescore the candidates.** Pass 2 fetches every candidate's whole-document code in one batch read. Holding a permit again, it scores each against `q` in parallel, averages in the best chunk's score from Pass 1 if the store sets a `chunk_weight` (*Ranking by the best chunk*, below), and returns the best `top_k`, best first.
 
 ### Reading on (the adaptive probe)
 
@@ -530,6 +531,34 @@ A chunk in a posting that was not read contributes **0** to its query vector's t
 
 Pass 2 scores each candidate against the **single whole-query embedding**, which mirrors the document's single whole-text embedding. There is nothing to combine: each document is scored once by one `MultiBitQuanDotProductEstimator`, so each appears exactly once in the results.
 
+### Ranking by the best chunk
+
+One embedding of a whole text is an average of everything the text says. That suits a document about one thing. It suits a long document about several things less well: a profile listing ten jobs, one of which is exactly what the query describes, scores on all ten. Its best chunk, the passage about that one job, scores high, but by default the final ranking does not look at it. Chunks decide which documents become candidates, and nothing more.
+
+The search setting `chunk_weight`, from 0 to 1, lets the best chunk count:
+
+```
+final score = (1 − chunk_weight) × whole-document score + chunk_weight × best chunk's score
+```
+
+For example, with a `chunk_weight` of 0.5:
+
+| Document | Whole document | Best chunk | Final score |
+|---|---:|---:|---:|
+| A: every job loosely related | 0.60 | 0.62 | 0.61 |
+| B: one job exactly right, nine unrelated | 0.52 | 0.76 | 0.64 |
+
+By the whole document alone, A comes first. With the best chunk counted, B does. Both numbers estimate a dot product with the same query vector, so they are averaged as they are, with no rescaling. A document with no usable chunk code keeps its whole-document score.
+
+**The default is 0**, which ranks by the whole document alone and reads nothing extra. Whether another value helps depends on the documents, and `best-chunk-ranking-study.md` measures four cases. Try it on your own data, per request, before setting it on a store.
+
+Two details follow from where the chunk scores come from:
+
+- **An indexed search uses Pass 1's score**, so the weight costs it nothing. Pass 1 has seen only the chunks in the postings it read. If a document's best chunk lies in a posting further away, a lesser chunk stands in for it and the document scores a little lower than it should.
+- **The exact path has read no posting** (*Predicate filtering*, below), so it reads each match's chunks: their posting ids from `{ns}_sparse_vector_meta`, then the codes by key. It therefore always uses the true best chunk, and takes longer per match. `auto` allows for that when it chooses a path.
+
+A result's `dot_product` is the final score. Its `error_bound` is still that of the whole-document estimate alone.
+
 ### Predicate filtering
 
 A filtered semantic search (`POST /stores/{ns}/semantic-search/filtered`) combines "semantically similar to X" with a condition on fields, such as "`status = 'active'`". The field index evaluates the condition first, and the search receives a membership test, `doc_filter`, an optional closure `Fn(&[u8]) -> bool`.
@@ -540,14 +569,14 @@ Pass 1 still sees only the matches in the postings it reads, and a match whose c
 
 1. The matches' keys are read from the test, sorted.
 2. Their whole-document codes are read by key, 2,048 at a time.
-3. Each is scored with Pass 2's estimator, and the best `top_k` are returned.
+3. Each is scored with Pass 2's estimator, and the best `top_k` are returned. With a `chunk_weight`, each match's chunk codes are read and scored as well.
 
-It reads no posting, and it needs no routing epoch, since whole-document codes do not depend on the partition. Its result is the true top `top_k` of the matches under Pass 2's score.
+It reads no posting. Without a `chunk_weight` it needs no routing epoch either, since whole-document codes do not depend on the partition; where a document's chunks are stored does, so with one it holds the epoch as any search does. Its result is the true top `top_k` of the matches under Pass 2's score.
 
 Which path a search takes depends on the condition's match count and the store's `filter_strategy` (`service/filter_plan.rs`):
 
 - A condition matching at most `first_pass_top_k` documents always takes the exact path: Pass 1 would have nothing to choose between.
-- Above that, `exact` and `inline` take that path. `auto`, the default, estimates both costs and takes the cheaper. The exact path costs a fixed time per match. The inline path costs a fixed time per entry read, and with the matches spread evenly it must read about `first_pass_top_k × entries ÷ matches` entries to find enough, at least `max_probes` postings' worth, plus a Pass 2 over `first_pass_top_k` candidates. So the exact path wins for rare conditions and the inline path for common ones.
+- Above that, `exact` and `inline` take that path. `auto`, the default, estimates both costs and takes the cheaper. The exact path costs a fixed time per match, and more when a `chunk_weight` makes it read chunks. The inline path costs a fixed time per entry read, and with the matches spread evenly it must read about `first_pass_top_k × entries ÷ matches` entries to find enough, at least `max_probes` postings' worth, plus a Pass 2 over `first_pass_top_k` candidates. So the exact path wins for rare conditions and the inline path for common ones.
 - An inline search under `auto` repeats the estimate between waves with the rate at which it actually found matches. When the matches turn out sparser near the query than the even spread assumed, and scoring every match has become the cheaper, it stops reading and takes the exact path; the response reports `inline_then_exact`.
 
 `Filtered-Search-Design.md` gives the design and the measured costs.
@@ -765,6 +794,7 @@ A store's schema holds its `vector_index` settings. `[semantic_search.maintenanc
 | `search.probe_strategy` | `adaptive` | `adaptive`: read on past `max_probes` until Pass 1 has `first_pass_top_k` documents; `fixed`: stop at `max_probes`. |
 | `search.probe_ceiling` | `4096` | The most postings an adaptive search reads; at least `max_probes`. |
 | `search.filter_strategy` | `"auto"` | How a filtered search applies its predicate: by estimated cost, or always `exact` or `inline`. |
+| `search.chunk_weight` | `0` | The share of the final score that comes from a document's best chunk; `0` ranks by the whole document alone. |
 | `search.first_pass_top_k` | `1000` | Candidates kept after Pass 1 for dense re-ranking. |
 | `search.top_k` | `100` | Results returned. |
 | `maintenance.*` | see §3.6 | How the store's partition splits, reassigns and merges. |
