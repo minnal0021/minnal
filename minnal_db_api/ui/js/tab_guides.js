@@ -288,7 +288,8 @@ function guideVopsTrace() {
       search reads them, closest first, with how many documents each holds and the best and worst first-pass score in
       it. It also runs the store's normal search for the same query and marks the documents that search returned.</p>
     <p><b>Terms.</b> A search scores in two passes. <b>Pass 1</b> scores every chunk code in the postings it reads, which
-      is fast but approximate. <b>Pass 2</b> re-ranks the best Pass-1 candidates with a more precise whole-document code.
+      is fast but approximate. <b>Pass 2</b> re-ranks the best Pass-1 candidates with a more precise whole-document code,
+      averaged with the document's best chunk score when the store's <code>chunk_weight</code> is above 0.
       A search first reads its nearest <code>max_probes</code> postings. Under the <code>adaptive</code> probe strategy (the
       default) it reads the next-nearest in further waves when those hold too few candidates, up to
       <code>probe_ceiling</code>; under <code>fixed</code> it stops there.</p>
@@ -330,8 +331,9 @@ function guideVopsSettings() {
         <code>first_pass_top_k</code> (candidates Pass 1 hands to Pass 2), <code>top_k</code> (results returned),
         <code>probe_strategy</code> (<code>adaptive</code>: read on past <code>max_probes</code> when those postings hold
         too few candidates; <code>fixed</code>: stop there), <code>probe_ceiling</code> (the most postings an adaptive
-        search reads) and <code>filter_strategy</code> (how a filtered search applies its predicate: <code>auto</code>,
-        <code>exact</code> or <code>inline</code>). A search request can override each one.</li>
+        search reads), <code>filter_strategy</code> (how a filtered search applies its predicate: <code>auto</code>,
+        <code>exact</code> or <code>inline</code>) and <code>chunk_weight</code> (how much of a result's final score comes
+        from its best-matching chunk, 0 to 1). A search request can override each one.</li>
       <li><b>Partition maintenance.</b> The target posting size, and the rules for splitting and merging postings.</li>
     </ul>
     <p><b>Notes.</b></p>
@@ -339,6 +341,10 @@ function guideVopsSettings() {
       <li>A higher <code>max_probes</code> reads more postings per search: results come closer to a full read, and
         searches take longer. To see the effect before you change it, run a recall check with a Max probes override on
         the ${vopsTabLink('decision', 'Rebuild')} tab.</li>
+      <li><code>chunk_weight</code> 0 ranks by the whole document alone. A value around 0.5 can help when documents are long
+        and one passage is what makes them relevant, such as one job in a profile. On other collections it can make
+        ranking worse, so compare results on your own data. A recall check cannot tell you: it measures what a search
+        misses, not how well results are ranked.</li>
     </ul>`);
 }
 

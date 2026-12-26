@@ -362,7 +362,7 @@ function renderProbeTracePanel(p, isCurrent) {
       <tbody>
       ${pair('Document', 'The document\'s id. Click it to open the document.', idLink)}
       ${pair('Pass-1 score', 'The document\'s best chunk here, scored with the store\'s Pass-1 codes against the query. The node\'s colour is the Max score.', (s) => (s ? `${s === p.max ? swatch(s) : ''}${num3(s.dot_product)}` : '—'))}
-      ${pair('Pass-2 score', 'The document\'s Pass-2 score: its whole-document code against the query, what search results are ranked by.', (s) => num3(s?.pass2))}
+      ${pair('Pass-2 score', 'The document\'s Pass-2 score: its whole-document code against the query, averaged with its best chunk\'s score when the store\'s chunk_weight is above 0. Search results are ranked by it.', (s) => num3(s?.pass2))}
       ${showInResults ? pair('In search results', inResultsTip, inResults) : ''}
       </tbody>
     </table>`;

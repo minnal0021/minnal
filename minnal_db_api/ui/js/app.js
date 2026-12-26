@@ -1948,7 +1948,7 @@ function renderKvSemanticResults(data, opts) {
 
   return header + nav + `<div class="tbl-wrap"><table class="tbl">
     <thead><tr>
-      <th>Key</th><th>Dot Product</th><th>Value</th><th></th>
+      <th>Key</th>${scoreHeader()}<th>Value</th><th></th>
     </tr></thead>
     <tbody>${rows}</tbody>
   </table></div>`;
@@ -2114,6 +2114,16 @@ const FILTER_PATH_TIP = {
   inline: 'The index was read, and the predicate checked on each chunk read.',
   inline_then_exact: 'The index was read first, but the matches lay too sparsely near the query, so every matching document was scored directly instead.',
 };
+
+// The score column of semantic results. Under a store's `chunk_weight` the
+// score is no longer the whole document's alone, so the tooltip says what it is.
+function scoreHeader() {
+  const w = state.selectedStore?.vector_index?.search?.chunk_weight ?? 0;
+  const tip = w > 0
+    ? `What results are ranked by: ${+((1 - w) * 100).toFixed(2)}% the whole document's estimated similarity to the query, ${+(w * 100).toFixed(2)}% its best-matching chunk's (this store's chunk_weight is ${w}).`
+    : 'What results are ranked by: the whole document\'s estimated similarity to the query (higher = more similar).';
+  return `<th title="${esc(tip)}">Dot Product</th>`;
+}
 
 function renderSearchReport(data) {
   const p = data?.probe, f = data?.filter;
@@ -2292,7 +2302,7 @@ function renderSemanticResults(data, opts) {
 
   return degraded + header + nav + `<div class="tbl-wrap"><table class="tbl">
     <thead><tr>
-      <th style="min-width:100px">Document ID</th><th>Dot Product</th>
+      <th style="min-width:100px">Document ID</th>${scoreHeader()}
       ${fieldHeaders}
       <th></th>
     </tr></thead>

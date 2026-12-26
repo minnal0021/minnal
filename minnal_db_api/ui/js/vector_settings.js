@@ -50,6 +50,7 @@ const VSET_GROUPS = [
       { key: 'probe_strategy',        path: ['search', 'probe_strategy'],        type: 'choice', choices: ['adaptive', 'fixed'] },
       { key: 'probe_ceiling',         path: ['search', 'probe_ceiling'],         type: 'int' },
       { key: 'filter_strategy',       path: ['search', 'filter_strategy'],       type: 'choice', choices: ['auto', 'exact', 'inline'] },
+      { key: 'chunk_weight',          path: ['search', 'chunk_weight'],          type: 'ratio' },
     ],
   },
   {
