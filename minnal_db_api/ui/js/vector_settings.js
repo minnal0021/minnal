@@ -294,7 +294,7 @@ async function fillVectorSpecForm(prefix) {
     const el = document.getElementById(`${prefix}-${f.key}`);
     const d = vsetDefault(f);
     if (!el || d == null) return;
-    if (el.tagName === 'SELECT') el.options[0].textContent = `default (${d ? 'on' : 'off'})`;
+    if (el.tagName === 'SELECT') el.options[0].textContent = `default (${vsetFmt(f, d)})`;
     else el.placeholder = vsetFmt(f, d);
   }));
   onVectorSpecModelChange(prefix);

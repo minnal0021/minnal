@@ -27,9 +27,9 @@ The interface is organised into four tabs, each mapping onto a part of the minna
 
 | Tab | Purpose |
 |---|---|
-| **Schema** | Create, view, amend, and delete document stores and KV stores; manage field indices and embedding fields; view a semantic-search store's vector-index settings and change its search and maintenance settings (see [Vector-index settings](#vector-index-settings)). |
+| **Schema** | Create, view, amend, and delete document stores and KV stores; manage field indices (up to 10 per store, each holding one value or a list of values) and embedding fields; view a semantic-search store's vector-index settings and change its search and maintenance settings (see [Vector-index settings](#vector-index-settings)). |
 | **Documents** | Browse, get, put, and delete documents; range scans and prefix scans with pagination. |
-| **Query** | Run predicate queries against field indices, plus semantic search and filtered semantic search. |
+| **Query** | Run predicate queries against field indices, including `CONTAINS`, `CONTAINS ANY` and `CONTAINS ALL` on list fields and `IS MISSING` on any indexed field, plus semantic search and filtered semantic search. |
 | **Admin** | Six sub-tabs. **Storage**: server health, storage stats, WAL/LSM/value-log inspection, schema import. **Ops Metrics**: rates and latency over a chosen window (operations per second with p50/p95/p99, the embed queue, field-index changes, WAL fsyncs, bytes written, GC), uptime and restarts, for the engine or the selected store, refreshed every 10 s; then the engine-wide and per-store counters since startup, including the field-index write buffer. **Field Indexes**: builds, health and repair, waste, blob and row-map stats, reindex and drop. **Vector Indexes**: every vector store, and one store in detail, including whether a partition rebuild would help (see [Vector Indexes](#vector-indexes)). **Lifecycle**: the index jobs of the selected store (running and ended, with their progress and a Cancel button) or every store's running jobs, and the lifecycle audit log (see [Store lifecycle](#store-lifecycle)). **System Maintenance**: the server-wide actions — value-log GC, WAL GC, LSM compaction, field index checkpoint and clearing the query-embedding cache — each with what it does; they cover every namespace, whatever the sidebar selects. |
 
 ### Store lifecycle
