@@ -220,8 +220,8 @@ impl BitsetContainer {
             // First partial word: bits lo_bit..=63
             self.bits.0[lo_word] ^= u64::MAX << lo_bit;
             // Middle full words
-            for w in (lo_word + 1)..hi_word {
-                self.bits.0[w] ^= u64::MAX;
+            for word in &mut self.bits.0[lo_word + 1..hi_word] {
+                *word ^= u64::MAX;
             }
             // Last partial word: bits 0..=hi_bit
             let hi_mask = if hi_bit == 63 { u64::MAX } else { (1u64 << (hi_bit + 1)) - 1 };

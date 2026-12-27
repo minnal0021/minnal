@@ -561,11 +561,7 @@ impl SkipList {
 
         // Keys arena must fit in u32 and have room for the key bytes.
         let key_base = self.keys.len();
-        if key_base.saturating_add(key_len) >= (u32::MAX as usize) {
-            return false;
-        }
-
-        true
+        key_base.saturating_add(key_len) < (u32::MAX as usize)
     }
 
     /// Convenience guard for typical inserts when you don't know the height yet.
