@@ -1,6 +1,7 @@
 //! Tests of `DocStore` across its modules.
 
 mod field_count_cost;
+mod field_values;
 mod list_fields;
 mod metrics;
 mod open;

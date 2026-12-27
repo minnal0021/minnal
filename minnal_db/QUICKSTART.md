@@ -415,6 +415,33 @@ to it and wait for it to finish; their `begin_*` forms return at once. To tune
 the engine or the governor, open with `DocStore::builder(path)`, set
 `.db_config(..)` or `.lifecycle(..)`, then `.open()`.
 
+To see which values an indexed field has, page through `DocStore::field_values`. Each
+value comes with its number of documents, and a list field lists the elements of its
+lists. That is useful for offering a user filters to choose from:
+
+```rust,no_run
+# use minnal_db::DocStore;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let store = DocStore::open("/tmp/docs").await?;
+let mut after = None;
+loop {
+    let page = store.field_values("users", "status", after, 100).await?;
+    for v in &page.values {
+        println!("{:?}: {} documents", v.value, v.docs);
+    }
+    after = page.next;
+    if after.is_none() {
+        break;
+    }
+}
+# Ok(()) }
+```
+
+The values come in order of value, not of count, so finding the most common ones
+means reading every page. `page.degraded` says that the index is incomplete, for
+example while it is being built.
+
 #### Key types
 
 `key_type` fixes the shape of every document ID in the store:

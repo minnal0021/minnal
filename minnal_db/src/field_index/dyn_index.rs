@@ -351,6 +351,24 @@ impl DynFieldIndex {
         }
     }
 
+    /// Up to `limit` values above `after`, in order, each with its number of
+    /// rows. A list field lists the elements of its lists. An `after` of another
+    /// type than the field's lists nothing.
+    pub fn values_after(&self, after: Option<&IndexValue>, limit: usize) -> Vec<(IndexValue, usize)> {
+        fn wrap<V>(values: Vec<(V, usize)>, kind: fn(V) -> IndexValue) -> Vec<(IndexValue, usize)> {
+            values.into_iter().map(|(v, rows)| (kind(v), rows)).collect()
+        }
+        match (&self.inner, after) {
+            (DynFieldIndexInner::Bool(fi), None) => wrap(fi.values_after(None, limit), IndexValue::Bool),
+            (DynFieldIndexInner::Bool(fi), Some(IndexValue::Bool(v))) => wrap(fi.values_after(Some(v), limit), IndexValue::Bool),
+            (DynFieldIndexInner::Int(fi), None) => wrap(fi.values_after(None, limit), IndexValue::Int),
+            (DynFieldIndexInner::Int(fi), Some(IndexValue::Int(v))) => wrap(fi.values_after(Some(v), limit), IndexValue::Int),
+            (DynFieldIndexInner::Str(fi), None) => wrap(fi.values_after(None, limit), IndexValue::Str),
+            (DynFieldIndexInner::Str(fi), Some(IndexValue::Str(v))) => wrap(fi.values_after(Some(v), limit), IndexValue::Str),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether any bitmap blob has failed to load or store since this index was
     /// opened — i.e. a query may have silently dropped rows. The owner should
     /// rebuild this field from the WAL when this is `true`. Latches once set.

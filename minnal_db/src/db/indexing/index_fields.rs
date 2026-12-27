@@ -75,6 +75,37 @@ impl Database {
         ns_index.get(field_id).map(|e| e.index.read().distinct_count())
     }
 
+    /// Up to `limit` of a field's values above `after`, in order, each with its
+    /// number of rows, and whether the index is known to be missing updates.
+    ///
+    /// Returns `None` when the field is not active.
+    pub fn field_index_values(
+        &self,
+        namespace_id: NamespaceId,
+        field_id: FieldId,
+        after: Option<crate::IndexValue>,
+        limit: usize,
+    ) -> Option<(Vec<(crate::IndexValue, usize)>, bool)> {
+        /// Values counted under one hold of the index lock. Counting reads the
+        /// values' bitmaps, from disk if they are not in memory, and the worker
+        /// that applies writes to the index waits meanwhile.
+        const BATCH: usize = 64;
+        let store = self.get_store(namespace_id).ok()?;
+        let index = std::sync::Arc::clone(&store.namespace_index.read().get(field_id)?.index);
+        let mut values: Vec<(crate::IndexValue, usize)> = Vec::new();
+        while values.len() < limit {
+            let want = BATCH.min(limit - values.len());
+            let from = values.last().map(|(v, _)| v).or(after.as_ref());
+            let batch = index.read().values_after(from, want);
+            let last = batch.len() < want;
+            values.extend(batch);
+            if last {
+                break;
+            }
+        }
+        Some((values, !self.degraded_among(namespace_id, &[field_id]).is_empty()))
+    }
+
     /// Reclaimable dead-space ratios (`0.0..1.0`) for a field's two append-only
     /// stores, as `(bitmap_waste, keymap_waste)`. The bitmap store grows with
     /// per-document churn; the keymap store grows under distinct-value churn.
