@@ -53,7 +53,8 @@ pub(crate) fn decode_cursor(s: &str) -> Result<Vec<u8>, AppError> {
     minnal_db::hex_to_bytes(s).ok_or_else(|| minnal_db::DocStoreError::InvalidId("cursor must be an even-length string of hex digits".into()).into())
 }
 
-pub fn router() -> Router<AppState> {
+/// Every route of the REST API, over `state`.
+pub fn router(state: AppState) -> Router {
     Router::new()
         // ── Admin / storage diagnostics (read) ───────────────────────────────
         .route("/admin/storage/health", get(admin_storage::health))
@@ -168,6 +169,7 @@ pub fn router() -> Router<AppState> {
             "/stores/{ns}/kv/semantic-search",
             post(kv::search_kv_semantic).get(reserved_key).put(reserved_key).delete(reserved_key),
         )
+        .with_state(state)
 }
 
 #[cfg(test)]

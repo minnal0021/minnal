@@ -1,20 +1,16 @@
 //! The `minnal_db_api` server: reads the config file, sets up logging, opens
-//! the document store with every background worker, serves the REST routes and
-//! shuts the store down cleanly on SIGINT or SIGTERM.
+//! the document store with every background worker, serves the REST routes of
+//! the `minnal_db_api` library and shuts the store down cleanly on SIGINT or
+//! SIGTERM.
 
 mod config;
 mod config_report;
-mod error;
-mod id;
-mod limits;
-mod routes;
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use config::DocStoreApiConfig;
-use minnal_db::doc_store::StoredSchema;
-use minnal_db::semantic_search::service::SemanticSearchConfig as EmbeddingServiceConfig;
-use minnal_db::{AsyncDb, DocStore, DocStoreSchema, KvStoreSchema};
+use minnal_db::DocStore;
+use minnal_db_api::{AppState, router};
 use tracing::{error, info};
 
 /// jemalloc, not the system allocator: under concurrent load glibc malloc keeps
@@ -22,57 +18,6 @@ use tracing::{error, info};
 /// (`minnal_db/QUICKSTART.md`, "Choosing a memory allocator").
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-/// Shared application state passed to every handler via axum's `State` extractor.
-#[derive(Clone)]
-pub struct AppState {
-    /// The underlying document store.
-    pub store: Arc<DocStore>,
-    /// The engine under it (the store's own handle), for the admin routes on the
-    /// engine's statistics and maintenance.
-    pub db: Arc<AsyncDb>,
-    /// Embedding-service settings for semantic search (URL, timeouts, cache
-    /// TTL), used to probe a namespace's model when it enables semantic search.
-    ///
-    /// `None` only where a server is built without semantic search (tests).
-    /// Set once at startup and never mutated.
-    pub embedding_service: Option<EmbeddingServiceConfig>,
-    /// Monotonic timestamp recorded when the server process started.
-    ///
-    /// Used by the `GET /admin/storage/health` endpoint to report uptime.
-    pub started_at: Instant,
-    /// Set while a (background) index checkpoint (field-index flush + compaction)
-    /// is running, so the on-demand endpoint can reject overlapping runs instead
-    /// of stacking expensive flush/compaction passes.
-    pub index_checkpoint_running: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl AppState {
-    /// Every document store's schema by name, from the store's schema cache
-    /// (no I/O; always current, whoever changed a schema).
-    pub fn doc_schemas(&self) -> HashMap<String, Arc<DocStoreSchema>> {
-        self.store
-            .schemas()
-            .into_iter()
-            .filter_map(|s| match s {
-                StoredSchema::Doc(s) => Some((s.namespace.clone(), s)),
-                StoredSchema::Kv(_) => None,
-            })
-            .collect()
-    }
-
-    /// Every KV store's schema by name; see [`doc_schemas`](Self::doc_schemas).
-    pub fn kv_schemas(&self) -> HashMap<String, Arc<KvStoreSchema>> {
-        self.store
-            .schemas()
-            .into_iter()
-            .filter_map(|s| match s {
-                StoredSchema::Kv(s) => Some((s.namespace.clone(), s)),
-                StoredSchema::Doc(_) => None,
-            })
-            .collect()
-    }
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -132,16 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         minnal_db::doc_store::SCHEMA_NAMESPACE
     );
 
-    let state = AppState {
-        db: store.db(),
-        store,
-        embedding_service: Some(service),
-        started_at: Instant::now(),
-        index_checkpoint_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    };
-
-    let shutdown_store = Arc::clone(&state.store);
-    let app = routes::router().with_state(state);
+    let app = router(AppState::new(Arc::clone(&store), Some(service)));
     let listener = tokio::net::TcpListener::bind(cfg.listen_addr()).await?;
     info!("listening on http://{}", cfg.listen_addr());
 
@@ -151,7 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // them at the next start, from their records.
     // Stop all background workers (vec-index, GC, WAL GC, LSM compaction,
     // index checkpoint, TTL) and flush all in-memory state to disk.
-    if let Err(e) = shutdown_store.shutdown().await {
+    if let Err(e) = store.shutdown().await {
         error!("error during store shutdown: {e}");
     }
 

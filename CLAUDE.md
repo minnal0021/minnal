@@ -13,10 +13,11 @@
 `minnal_db` is **one publishable library crate**; the former `index`,
 `semantic_search`, and `minnal_doc_store` crates are folded in as modules and
 selected by cargo feature. `minnal_db_api` and `minnal_tools` are `publish = false`
-binary crates on top.
+crates on top. `minnal_db_api` is the server program and a small library: `router`
+and `AppState`, for programs that embed `minnal_db` and serve the REST API themselves.
 
 ```
-minnal_db_api          ← Axum REST API server (binary; enables doc-store + semantic-search)
+minnal_db_api          ← Axum REST API (server binary + router library; enables doc-store + semantic-search)
 minnal_tools           ← standalone bulk-loader binary
 minnal_db  (library, features: kv-store [default], doc-store, semantic-search)
     src/db/ src/kv_store/ src/storage/   ← LSM + value-log KV engine (WiscKey-style)   [always]
