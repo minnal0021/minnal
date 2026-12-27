@@ -124,6 +124,26 @@ impl AsyncDb {
         self.inner.inner.field_index_distinct_count(namespace_id, field_id)
     }
 
+    /// Up to `limit` of a field's indexed values above `after`, in order, each
+    /// with the number of rows that have it. The flag says whether the index is
+    /// known to be missing updates, as
+    /// [`QueryOutcome::degraded_fields`](crate::QueryOutcome) does for a query.
+    /// `None` if the field is not currently active.
+    ///
+    /// Like a query, it answers from what the index worker has applied.
+    pub async fn field_index_values(
+        &self,
+        namespace_id: NamespaceId,
+        field_id: FieldId,
+        after: Option<crate::IndexValue>,
+        limit: usize,
+    ) -> Result<Option<(Vec<(crate::IndexValue, usize)>, bool)>> {
+        let db = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || db.inner.field_index_values(namespace_id, field_id, after, limit))
+            .await
+            .map_err(|e| KVError::Io(std::io::Error::other(e)))
+    }
+
     /// Reclaimable dead-space ratios `(bitmap_waste, keymap_waste)` for a field,
     /// or `None` if the field is not currently active.
     pub fn field_index_waste(&self, namespace_id: NamespaceId, field_id: FieldId) -> Option<(f64, f64)> {

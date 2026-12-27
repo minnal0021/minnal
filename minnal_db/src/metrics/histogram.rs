@@ -146,7 +146,7 @@ impl HistogramSnapshot {
 
     /// The mean duration in milliseconds, `None` when nothing was recorded.
     pub fn mean_ms(&self) -> Option<f64> {
-        (self.count > 0).then(|| self.sum_us as f64 / self.count as f64 / 1000.0)
+        (self.count > 0).then_some(self.sum_us as f64 / self.count as f64 / 1000.0)
     }
 }
 

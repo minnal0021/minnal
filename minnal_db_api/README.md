@@ -2,6 +2,8 @@
 
 The `minnal_db_api` binary exposes minnal's document and key-value stores over an HTTP REST API. It is a thin Axum server built on the [`minnal_db`](../minnal_db) crate (with the `doc-store` and `semantic-search` features enabled). For **embedded** in-process use instead, see [`minnal_db/QUICKSTART.md`](../minnal_db/QUICKSTART.md).
 
+The crate is also a library, for a program that embeds `minnal_db` and wants to serve this API itself. Only one program at a time can open a database, so without this, tools that use the REST API cannot reach a database that another program has open. `minnal_db_api::router(AppState::new(store, embedding_service))` returns the routes as an axum `Router`, which can be served under a path of its own with `nest`. The crate's documentation (`minnal_db_api/src/lib.rs`) has an example. The API has no authentication, so the program that serves it has to control who can reach it.
+
 Both store kinds live under a single `/stores` path; the kind is set by a mandatory `store_type` field at creation and resolved from the schema thereafter.
 
 **Document stores** (`store_type: "doc"`) — JSON objects stored by a typed primary key, with optional field-level indices and semantic search; data under `/stores/{ns}/docs`.

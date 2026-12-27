@@ -2,8 +2,12 @@
 name = "minnal_db_api"
 version = "0.1.0"
 edition = "2024"
-description = "RESTful HTTP API server for minnal_db"
+description = "RESTful HTTP API for minnal_db: an axum router, and the server program that serves it"
 publish = false
+
+[lib]
+name = "minnal_db_api"
+path = "src/lib.rs"
 
 [[bin]]
 name = "minnal_db_api"

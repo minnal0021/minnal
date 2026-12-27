@@ -285,7 +285,7 @@ fn ops_metrics_body(m: &minnal_db::EngineMetricsSnapshot) -> OpsMetricsBody {
             wal_writes: m.wal_writes,
             wal_commit_rounds: m.wal_commit_rounds,
             wal_commit_writes: m.wal_commit_writes,
-            writes_per_commit_round: (m.wal_commit_rounds > 0).then(|| m.wal_commit_writes as f64 / m.wal_commit_rounds as f64),
+            writes_per_commit_round: (m.wal_commit_rounds > 0).then_some(m.wal_commit_writes as f64 / m.wal_commit_rounds as f64),
             apply_failures: m.apply_failures,
         },
         compaction: CompactionMetrics {
@@ -300,7 +300,8 @@ fn ops_metrics_body(m: &minnal_db::EngineMetricsSnapshot) -> OpsMetricsBody {
             vlog_segments_reclaimed: m.vlog_segments_reclaimed,
             vlog_gc_bytes_reclaimed: m.vlog_gc_bytes_reclaimed,
             vlog_gc_bytes_rewritten: m.vlog_gc_bytes_rewritten,
-            vlog_gc_write_amplification: (m.vlog_gc_bytes_reclaimed > 0).then(|| m.vlog_gc_bytes_rewritten as f64 / m.vlog_gc_bytes_reclaimed as f64),
+            vlog_gc_write_amplification: (m.vlog_gc_bytes_reclaimed > 0)
+                .then_some(m.vlog_gc_bytes_rewritten as f64 / m.vlog_gc_bytes_reclaimed as f64),
             wal_gc_runs: m.wal_gc_runs,
             wal_segments_deleted: m.wal_segments_deleted,
         },
@@ -309,7 +310,7 @@ fn ops_metrics_body(m: &minnal_db::EngineMetricsSnapshot) -> OpsMetricsBody {
             bytes_appended: m.vector_wal_bytes_appended,
             fsyncs: m.vector_wal_fsyncs,
             flush_syncs: m.vector_wal_flush_syncs,
-            appends_per_fsync: (m.vector_wal_fsyncs > 0).then(|| m.vector_wal_appends as f64 / m.vector_wal_fsyncs as f64),
+            appends_per_fsync: (m.vector_wal_fsyncs > 0).then_some(m.vector_wal_appends as f64 / m.vector_wal_fsyncs as f64),
             gc_runs: m.vector_wal_gc_runs,
             segments_deleted: m.vector_wal_segments_deleted,
             pin_flushes: m.vector_wal_pin_flushes,

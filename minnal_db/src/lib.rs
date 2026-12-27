@@ -298,8 +298,9 @@ pub use storage::value_log::SegmentStats;
 #[cfg(feature = "doc-store")]
 pub use doc_store::{
     AttributeDef, AttributeType, AuditEvent, AuditRecord, BuildStatus, CursorPage, DocId, DocStore, DocStoreError, DocStoreSchema,
-    FieldBuildProgress, IndexKind, IndexSpec, IndexType, JobRecord, KeyType, KvKeyType, KvStoreSchema, KvValueType, LifecycleConfig, MAX_INDICES,
-    MAX_LIST_VALUES, MAX_STR_KEY_LEN, MetricsHistory, NamespaceState, Page, Pagination, SchemaAmendment, SchemaError, StoreType, StrKey,
+    FieldBuildProgress, FieldValue, FieldValuesPage, IndexKind, IndexSpec, IndexType, JobRecord, KeyType, KvKeyType, KvStoreSchema, KvValueType,
+    LifecycleConfig, MAX_INDICES, MAX_LIST_VALUES, MAX_STR_KEY_LEN, MetricsHistory, NamespaceState, Page, Pagination, SchemaAmendment, SchemaError,
+    StoreType, StrKey,
 };
 
 // Document-store types that only exist alongside `semantic-search`.

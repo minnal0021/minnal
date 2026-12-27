@@ -7,6 +7,7 @@
 //! *spill* writes out (see the type's *Changes are buffered in memory until the next spill*).
 
 mod spill;
+mod values;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;

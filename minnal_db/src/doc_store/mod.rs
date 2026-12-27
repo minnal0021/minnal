@@ -39,6 +39,7 @@ use crate::support::file_lock::{DirLock, LockError};
 mod diagnostics;
 mod documents;
 pub mod error;
+mod field_values;
 mod helpers;
 #[cfg(feature = "semantic-search")]
 mod in_flight;
@@ -95,6 +96,9 @@ pub use self::schema::{
     AttributeDef, AttributeType, DocStoreSchema, IndexKind, IndexSpec, IndexType, KeyType, KvKeyType, KvStoreSchema, KvValueType, MAX_INDICES,
     MAX_LIST_VALUES, SchemaAmendment, StoreType,
 };
+
+// ── Field values ──────────────────────────────────────────────────────────
+pub use self::field_values::{FieldValue, FieldValuesPage};
 
 // ── Pagination types ───────────────────────────────────────────────────────
 pub use self::pagination::{CursorPage, Page, Pagination};
