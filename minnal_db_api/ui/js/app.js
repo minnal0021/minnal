@@ -189,12 +189,32 @@ function handleModalOverlayClick(e) {
 }
 
 // ── Connection ────────────────────────────────────────────────────────────────
+
+// The API this console came with. The server has the console at ui/ beside the API's
+// own paths, so it is the page's address without ui/, wherever that is served.
+function ownApiUrl() {
+  if (window.location.protocol === 'file:') return 'http://localhost:8080';
+  return new URL('..', window.location.href).href.replace(/\/$/, '');
+}
+
+// Another server's address is kept for reloads of this browser tab only, so that a new
+// tab always opens on the console's own server.
+function rememberApiUrl(url) {
+  try {
+    if (url.replace(/\/$/, '') === ownApiUrl()) sessionStorage.removeItem('minnal_base_url');
+    else sessionStorage.setItem('minnal_base_url', url);
+  } catch { /* storage is blocked: the address is not kept */ }
+}
+function rememberedApiUrl() {
+  try { return sessionStorage.getItem('minnal_base_url'); } catch { return null; }
+}
+
 async function connect() {
   const url = document.getElementById('base-url-input').value.trim();
   if (!url) return;
   state.baseUrl = url;
   Api.setBaseUrl(url);
-  localStorage.setItem('minnal_base_url', url);
+  rememberApiUrl(url);
 
   const badge = document.getElementById('health-badge');
   badge.className = 'badge badge-unknown';
@@ -4735,15 +4755,7 @@ async function vqRetryEntry(ns, idHex, btn) {
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────────
 async function init() {
-  const saved = localStorage.getItem('minnal_base_url');
-  // When served over HTTP (e.g. via Docker/nginx), default to the same origin so
-  // nginx can proxy API calls — no manual configuration needed.
-  // When opened as a file:// URL fall back to the direct API address.
-  const defaultUrl = window.location.protocol !== 'file:'
-    ? window.location.origin
-    : 'http://localhost:8080';
-
-  const url = saved ?? defaultUrl;
+  const url = rememberedApiUrl() ?? ownApiUrl();
   state.baseUrl = url;
   document.getElementById('base-url-input').value = url;
   Api.setBaseUrl(url);

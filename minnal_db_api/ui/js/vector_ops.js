@@ -10,7 +10,7 @@
  * rebuild itself, the recorded history of all three, and the store's
  * vector-index settings beside the server's defaults.
  *
- * Endpoints (minnal branch dynamic-rabitq-index):
+ * Endpoints:
  *   GET  /admin/indices/{ns}/vector/partition[?codes=true]
  *   GET  /admin/indices/{ns}/vector/postings
  *   GET  /admin/indices/{ns}/vector/centres
@@ -444,8 +444,7 @@ function renderVopsBody() {
   const body = document.getElementById('vops-body');
   if (!body) return;
   if (vops.loadError && !vops.partition && vops.sub !== 'overview') {
-    body.innerHTML = `<div class="alert alert-error">Could not load the partition of ${esc(vops.ns)}: ${esc(vops.loadError)}.
-      This panel needs a minnal server from the dynamic-rabitq-index branch.</div>`;
+    body.innerHTML = `<div class="alert alert-error">Could not load the partition of ${esc(vops.ns)}: ${esc(vops.loadError)}.</div>`;
     return;
   }
   const r = {

@@ -1,9 +1,10 @@
-//! minnal's REST API as an axum [`Router`](axum::Router), over a store that is
-//! already open.
+//! minnal's REST API and its web console as an axum [`Router`](axum::Router), over
+//! a store that is already open.
 //!
 //! The `minnal_db_api` program serves it. A program that embeds `minnal_db` can
-//! serve it too, which gives tools that speak the REST API (such as `minnal_ui`)
-//! access to a database that only one program at a time can open:
+//! serve it too, which gives the console, and tools that speak the REST API, access
+//! to a database that only one program at a time can open. Here the API is under
+//! `/engine` and the console at `/engine/ui/`:
 //!
 //! ```no_run
 //! # async fn f() -> Result<(), Box<dyn std::error::Error>> {
