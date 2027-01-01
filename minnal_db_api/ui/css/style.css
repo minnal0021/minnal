@@ -61,6 +61,21 @@ a { color: var(--accent); text-decoration: none; }
 .topbar-status { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .uptime { color: var(--text-3); font-size: 12px; }
 
+/* Inside another page, which has a top bar of its own: no logo, and the health badge
+   moves into the row of tabs where there is room for both. */
+.framed .topbar-brand { display: none; }
+@media (min-width: 900px) {
+  .framed .app {
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-areas: "sidebar main";
+  }
+  .framed .topbar {
+    position: absolute; top: 0; right: 0;
+    height: 48px;
+    background: none; border: none;
+  }
+}
+
 /* ── Sidebar ─────────────────────────────────────────────────────────── */
 .sidebar {
   grid-area: sidebar;

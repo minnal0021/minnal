@@ -72,6 +72,8 @@ The server has the console at `ui/`, beside the API's own paths `/stores` and `/
 
 The second row is a program that embeds minnal and serves its routes under a path of its own, here `/engine`. Such a program gets the console without any further work; the crate documentation in [`src/lib.rs`](../src/lib.rs) has an example.
 
+Such a program can also show the console in a frame of its own page, if both have the same origin; pages of any other origin are refused. Inside a frame the console leaves out its logo, and in a frame at least 900 pixels wide the health badge moves into the row of tabs, so that the page does not have two top bars.
+
 The console works only with the server it came from. To manage another minnal server, open that server's own `/ui/`.
 
 ---
