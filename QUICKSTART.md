@@ -173,12 +173,10 @@ The examples below assume the server is running locally on its default port
 (`8080`); every request is self-contained, so you can copy any block and run it
 directly.
 
-> **Prefer a GUI?** [minnal0021/minnal_ui](https://github.com/minnal0021/minnal_ui)
-> is a companion single-page web app you can run alongside the REST server and
-> point at its address for a rich graphical experience — browsing stores, editing
-> documents, and running queries and semantic search without hand-writing `curl`.
-> See the [minnal_ui README](https://github.com/minnal0021/minnal_ui#readme) for
-> its quickstart.
+> **Prefer a GUI?** Once the server runs, open <http://localhost:8080/ui/>. The
+> web console browses stores, edits documents, and runs queries and semantic
+> search without hand-written `curl`. It is part of the server, so there is
+> nothing else to start. See [its guide](minnal_db_api/ui/README.md).
 
 ### Start the Server
 
@@ -207,7 +205,7 @@ cargo run -p minnal_db_api -- config/sample.toml
 ```
 
 The server listens on `0.0.0.0:8080` by default (configurable via
-`[api] listen_addr`). To stop it, send SIGINT (`Ctrl-C`) or SIGTERM.
+`[api] listen_addr`), and the web console is at `/ui/`. To stop it, send SIGINT (`Ctrl-C`) or SIGTERM.
 
 ### Configuration
 

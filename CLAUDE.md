@@ -15,6 +15,10 @@
 selected by cargo feature. `minnal_db_api` and `minnal_tools` are `publish = false`
 crates on top. `minnal_db_api` is the server program and a small library: `router`
 and `AppState`, for programs that embed `minnal_db` and serve the REST API themselves.
+The web console is `minnal_db_api/ui` (plain HTML, CSS and JavaScript, no build step),
+served at `ui/` beside the API's paths by `src/routes/ui.rs`. Other programs nest the
+router under a path, so the console uses only relative addresses. A new file needs a
+line in `FILES` there. Change the console in the same PR as the routes it uses.
 
 ```
 minnal_db_api          ← Axum REST API (server binary + router library; enables doc-store + semantic-search)
@@ -92,7 +96,7 @@ finds where something lives from file and folder names alone.
 - Writes are single-op only (`put`/`delete`/`merge`): there is no multi-op batch or transaction primitive, and each returns only once a WAL fsync covers it. The order of a multi-step write, and which writes skip the WAL, are load-bearing for crash safety: read `minnal_db/CLAUDE.md` → *Write durability and ordering* before changing a write path, the embed queue or a cleanup delete.
 - User-facing scans are cursor-paginated, never unbounded: `minnal_db/CLAUDE.md` → *Scan / read API*.
 - **Release every lock as early as possible** (user rule, 2026-11-15). A lock is held for memory work, never for I/O it can avoid: everyone queued behind it pays for whatever its holder does. Do I/O before taking it or after releasing it, and bound the work one hold covers (value-log GC re-points one batch per hold of the bucket lock, not a whole segment; a write's field-index spill runs after the lock). Where a lock must cover I/O, say so where it is taken and why it is bounded. See `minnal_db/CLAUDE.md` → *Concurrency & correctness invariants* for the engine's locks and their known exceptions.
-- **Keep the write path to what durability and order need, and move everything else off it** (user rule, 2026-11-15, alongside the lock rule above). A write does only what makes it durable (the WAL fsync), ordered (its version, decided under its bucket lock) and readable by key (the value-log append and the memtable insert), and returns. Work derived from it (field indexes, the vector index, statistics, gap reports) is queued in that order and applied by a background worker, as the vector index already is: queries on derived structures may lag writes, and that lag is never hidden: each worker reports its queue depth, its oldest pending change's age and its rate in the metrics, and minnal_ui shows them. Anything left on the write path says, where it is done, why it cannot wait.
+- **Keep the write path to what durability and order need, and move everything else off it** (user rule, 2026-11-15, alongside the lock rule above). A write does only what makes it durable (the WAL fsync), ordered (its version, decided under its bucket lock) and readable by key (the value-log append and the memtable insert), and returns. Work derived from it (field indexes, the vector index, statistics, gap reports) is queued in that order and applied by a background worker, as the vector index already is: queries on derived structures may lag writes, and that lag is never hidden: each worker reports its queue depth, its oldest pending change's age and its rate in the metrics, and the web console shows them. Anything left on the write path says, where it is done, why it cannot wait.
 - Run `cargo clippy` before committing
 
 ## Writing docs

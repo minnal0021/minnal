@@ -2,7 +2,7 @@
 
 The `minnal_db_api` binary exposes minnal's document and key-value stores over an HTTP REST API. It is a thin Axum server built on the [`minnal_db`](../minnal_db) crate (with the `doc-store` and `semantic-search` features enabled). For **embedded** in-process use instead, see [`minnal_db/QUICKSTART.md`](../minnal_db/QUICKSTART.md).
 
-The crate is also a library, for a program that embeds `minnal_db` and wants to serve this API itself. Only one program at a time can open a database, so without this, tools that use the REST API cannot reach a database that another program has open. `minnal_db_api::router(AppState::new(store, embedding_service))` returns the routes as an axum `Router`, which can be served under a path of its own with `nest`. The crate's documentation (`minnal_db_api/src/lib.rs`) has an example. The API has no authentication, so the program that serves it has to control who can reach it.
+The crate is also a library, for a program that embeds `minnal_db` and wants to serve this API itself. Only one program at a time can open a database, so without this, tools that use the REST API cannot reach a database that another program has open. `minnal_db_api::router(AppState::new(store, embedding_service))` returns the routes as an axum `Router`, which can be served under a path of its own with `nest`. The web console is among those routes: an API served under `/engine` has its console at `/engine/ui/`. The crate's documentation (`minnal_db_api/src/lib.rs`) has an example. The API has no authentication, so the program that serves it has to control who can reach it.
 
 Both store kinds live under a single `/stores` path; the kind is set by a mandatory `store_type` field at creation and resolved from the schema thereafter.
 
@@ -75,7 +75,12 @@ Or point it at a config file:
 ./target/release/minnal_db_api /path/to/config.toml
 ```
 
-The server listens on `0.0.0.0:8080` by default.
+The server listens on `0.0.0.0:8080` by default. Its web console is at
+<http://localhost:8080/ui/>; [`ui/README.md`](ui/README.md) is its guide.
+
+**Neither the API nor the console has a login.** Whoever can reach the address can
+read, change and delete everything. Set `[api] listen_addr = "127.0.0.1:8080"` to
+allow only programs on the same machine.
 
 ### 3 — Create a store
 
@@ -2644,7 +2649,7 @@ query: `max_probes` of them. This ranks every posting by distance from the
 query, takes a window of that order, and scores every document in the window
 exactly as Pass 1 does: by its best chunk's estimated dot product with the
 query. The window can sit anywhere, past `max_probes` too, so you can look at
-what a search leaves unread. minnal_ui draws it under *Vector Indexes → Probe
+what a search leaves unread. The web console draws it under *Vector Indexes → Probe
 trace*.
 
 To say whether a posting matters, the response also runs the store's own search
@@ -2664,7 +2669,7 @@ its last result scores.
 | `top_k` | the store's `top_k` | Results the baseline search returns, 1 to 10,000. Pass 2 only re-ranks what Pass 1 hands it, so the baseline's Pass 1 keeps the store's `first_pass_top_k` candidates, or `top_k` when that is more |
 
 The window must satisfy `start < end <=` the store's postings and hold at most
-1,024 postings, what the minnal_ui graph shows usefully. Ranking is cheap; only
+1,024 postings, what the web console's graph shows usefully. Ranking is cheap; only
 the window is read, so a window far down the order costs no more than one near
 the query.
 

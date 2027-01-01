@@ -1712,13 +1712,13 @@ entry-weighted means of the posting metrics, and the 20 postings with the
 highest mean drift: the **re-encode candidates**.
 
 **Surfaced as** `GET /admin/indices/{ns}/vector/partition` (the namespace
-summary above), and in minnal_ui
+summary above), and in the web console
 under Admin → Ops Metrics, per namespace: a "Vector partition" card with stat
 tiles (K, entries, foreign share, mean drift, mean error band), a
 histogram of posting sizes with the target marked, and the candidate table.
 
 **Posting list for visualisation.** A second endpoint returns every live
-posting with its size, so minnal_ui can draw the whole distribution rather than
+posting with its size, so the web console can draw the whole distribution rather than
 a summary:
 
 `GET /admin/indices/{ns}/vector/postings?sort=id|entries|chunks|drift&order=desc&cursor=&limit=&codes=`
@@ -1751,7 +1751,7 @@ a summary:
 - It reads only the in-memory per-posting counters (`NamespaceIvf`), never the
   sparse namespace, so it is cheap enough to poll.
 
-minnal_ui draws from it, in the same "Vector partition" card:
+The web console draws from it, in the same "Vector partition" card:
 
 - a histogram of posting sizes (chunks), with the target and the split
   (`split_limit`) and merge (`merge_limit`) thresholds marked;

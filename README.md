@@ -17,7 +17,7 @@ For a hands-on server walkthrough — build, bulk-load, and every endpoint — s
 >
 > **Open files:** the engine keeps many files open while it runs: each namespace holds two files per storage bucket, even when empty. The engine's small system namespaces have one bucket each; a store and the namespaces its writes and searches use have the default 8 (16 files each). A fresh API server holds about 60 descriptors, a document store adds 16, plus 4 per field index (and 3 for the row map of a store whose keys are not u64), and a semantic store about 70. With a few stores that passes the default per-process limit on macOS (256). So the first database a process opens raises the process's *soft* open-file limit to its hard limit (on macOS, to the kernel's per-process maximum, `kern.maxfilesperproc`), and logs the change. If the hard limit itself is low, raise it before starting (`ulimit -Hn`, or the service manager's setting).
 
-> **Companion UI:** [minnal0021/minnal_ui](https://github.com/minnal0021/minnal_ui) is a lightweight web UI that can be used to drive the minnal doc store.
+> **Web console:** the server also serves a console for the browser, at `http://localhost:8080/ui/`: manage stores, browse and edit documents, run queries and watch the server. There is nothing else to install or start. See **[its guide](minnal_db_api/ui/README.md)**.
 
 > **Companion embedding service:** [minnal0021/embedding_service](https://github.com/minnal0021/embedding_service) serves the **gemma** (EmbeddingGemma-300M) and **qwen** (Qwen3-Embedding-8B) embedding models over HTTP — the external dependency semantic search needs. Run it to get started with the minnal doc store's semantic search, point `semantic_search.embedding_service_url` at it (default `http://localhost:8001`). Each store picks its model in its schema (`vector_index.embedding_model`, default `gemma`).
 
@@ -304,7 +304,7 @@ Document writes return immediately without blocking on the embedding service. Ve
 
 ### Layer 5 — REST API (`minnal_db_api`)
 
-An [Axum](https://github.com/tokio-rs/axum) HTTP server (the `minnal_db_api` binary crate) that wraps `minnal_db` (with `doc-store` + `semantic-search`) in a full REST interface. At startup it loads every store's schema into memory, so requests can validate and route without touching disk first. It then serves all store, document, index, and semantic-search endpoints, tracking which namespaces have an index build or cleanup in progress so concurrent admin operations on the same namespace are rejected rather than racing each other.
+An [Axum](https://github.com/tokio-rs/axum) HTTP server (the `minnal_db_api` binary crate) that wraps `minnal_db` (with `doc-store` + `semantic-search`) in a full REST interface. At startup it loads every store's schema into memory, so requests can validate and route without touching disk first. It then serves all store, document, index, and semantic-search endpoints, tracking which namespaces have an index build or cleanup in progress so concurrent admin operations on the same namespace are rejected rather than racing each other. The web console is part of the same routes, at `/ui/`, and uses only this API.
 
 ---
 
@@ -369,8 +369,9 @@ minnal/
 │       ├── vector_index/   ← each store's vector-index settings (doc-store)
 │       ├── semantic_search/← IVF clustering, RaBitQ quantisation, vector↔KV bridge (semantic-search)
 │       └── doc_store/      ← JSON document and typed KV stores (doc-store)
-├── minnal_db_api/          ← Axum REST API server (binary)
-│   └── README.md           ← full REST API reference with curl examples
+├── minnal_db_api/          ← Axum REST API server (binary, and its routes as a library)
+│   ├── README.md           ← full REST API reference with curl examples
+│   └── ui/                 ← the web console, compiled into the server
 ├── minnal_tools/            ← minnal_tools binary (bulk_load and future tools)
 ├── service/
 │   ├── scripts/            ← release.sh / build_docker.sh / curl examples

@@ -785,7 +785,7 @@ decomposition could not reach)
 **✅ Implemented:** 2026-11-07, as a breaking change to `DocStore`'s public methods.
 `DocStore::db()` returns the engine handle, `AppState` holds it, and the 21 passthroughs
 are gone; `doc_store/diagnostics.rs` keeps the operations scoped to one store. The REST
-API is unchanged: every `/admin/storage` route `minnal_ui` calls returned the same status
+API is unchanged: every `/admin/storage` route the web console calls returned the same status
 and response shape (and the same error bodies) before and after. The repo has no
 changelog to record it in, so the commit message carries the breaking change.
 **Reaffirmed:** 2026-08-01 tech-debt review — the priority is right, but record
@@ -1075,8 +1075,8 @@ so a check before and after a rebuild compares like with like.
 TTLs, maintenance and rebuild threads, the recall check's limits, and the
 defaults new stores get), so a console can show them beside a store's own
 `vector_index`. Each recall check also returns its `seed`, so checks around a
-rebuild can be matched. minnal_ui shows all of it in a per-store **Vector Index
-Ops** tab (branch `dynamic-rabitq-index` of minnal_ui).
+rebuild can be matched. The web console shows all of it under **Admin → Vector
+Indexes**.
 
 **The history.** Every recall check, `partition?codes=true` read and finished
 rebuild is written to the system TTL namespace `system_partition_history`
