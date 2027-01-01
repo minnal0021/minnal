@@ -15,12 +15,6 @@
       <div class="topbar-brand">
         <img src="img/logo.svg" class="brand-logo" alt="மின்னல்" />
       </div>
-      <div class="topbar-url">
-        <label for="base-url-input">API URL</label>
-        <input type="text" id="base-url-input" value="http://localhost:8080"
-               onkeydown="if(event.key==='Enter') connect()" />
-        <button class="btn btn-accent" onclick="connect()">Connect</button>
-      </div>
       <div class="topbar-status">
         <span id="health-badge" class="badge badge-unknown">● unknown</span>
         <span id="uptime-label" class="uptime"></span>
@@ -34,7 +28,7 @@
         <button class="btn btn-sm btn-accent" onclick="showCreateStoreModal()">+ New</button>
       </div>
       <div id="store-list" class="store-list">
-        <div class="empty-sidebar">Connect to load stores</div>
+        <div class="empty-sidebar">Loading stores…</div>
       </div>
     </aside>
 
@@ -79,7 +73,7 @@
           <div id="admin-content" class="admin-content">
             <div class="welcome">
               <p class="welcome-icon">⚙️</p>
-              <p>Connect to view server diagnostics.</p>
+              <p>Loading server diagnostics…</p>
             </div>
           </div>
         </div>

@@ -13,10 +13,10 @@ use axum::{
 };
 
 /// What the console's page may do. Its buttons use inline handlers and it builds
-/// elements with inline styles, so both are allowed. It may send requests to any server,
-/// because its *API URL* field can name one. Only a page of the same origin may frame it.
+/// elements with inline styles, so both are allowed. It sends requests to this server
+/// only, and only a page of the same origin may frame it.
 const POLICY: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
-                      img-src 'self' data:; connect-src http: https:; base-uri 'none'; form-action 'none'; \
+                      img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
                       frame-ancestors 'self'";
 
 const HTML: &str = "text/html; charset=utf-8";

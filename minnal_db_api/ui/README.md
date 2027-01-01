@@ -72,7 +72,7 @@ The server has the console at `ui/`, beside the API's own paths `/stores` and `/
 
 The second row is a program that embeds minnal and serves its routes under a path of its own, here `/engine`. Such a program gets the console without any further work; the crate documentation in [`src/lib.rs`](../src/lib.rs) has an example.
 
-The **API URL** field at the top can name another minnal server. The address is kept while you reload that browser tab, and a new tab opens on the console's own server again. A browser lets a page read from another server only if that server allows it with CORS headers. minnal does not send any, so this needs a proxy in front of the other server that adds them. It is simpler to open the other server's own console.
+The console works only with the server it came from. To manage another minnal server, open that server's own `/ui/`.
 
 ---
 
@@ -194,6 +194,5 @@ A new file needs a line in `FILES` in [`src/routes/ui.rs`](../src/routes/ui.rs),
 
 ## Troubleshooting
 
-- **The badge says `unreachable`.** The server at the **API URL** does not answer. Check it with `curl http://localhost:8080/admin/storage/health`.
-- **The browser console shows CORS errors.** The **API URL** names a server other than the one the page came from. Open that server's own `/ui/` instead.
+- **The badge says `unreachable`.** The server stopped answering. Check it with `curl http://localhost:8080/admin/storage/health`, and reload the page once it runs.
 - **Semantic search fails, and the rest works.** It needs the embedding service, by default at `http://localhost:8001`. See [Semantic search](../README.md#semantic-search-async-vector-indexing).

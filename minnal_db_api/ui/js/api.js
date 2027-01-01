@@ -5,7 +5,8 @@
  * message on failure.  Callers are responsible for catching errors.
  */
 const Api = (() => {
-  let baseUrl = 'http://localhost:8080';
+  // Set by app.js before the first request.
+  let baseUrl = '';
 
   function setBaseUrl(url) {
     baseUrl = url.replace(/\/$/, '');

@@ -4,7 +4,6 @@
 
 // ── State ────────────────────────────────────────────────────────────────────
 const state = {
-  baseUrl:           'http://localhost:8080',
   stores:            [],   // DocStoreSchema[]
   kvStores:          [],   // KvStoreSchema[]
   selectedStore:     null, // DocStoreSchema | KvStoreSchema | null
@@ -192,30 +191,9 @@ function handleModalOverlayClick(e) {
 
 // The API this console came with. The server has the console at ui/ beside the API's
 // own paths, so it is the page's address without ui/, wherever that is served.
-function ownApiUrl() {
-  if (window.location.protocol === 'file:') return 'http://localhost:8080';
-  return new URL('..', window.location.href).href.replace(/\/$/, '');
-}
-
-// Another server's address is kept for reloads of this browser tab only, so that a new
-// tab always opens on the console's own server.
-function rememberApiUrl(url) {
-  try {
-    if (url.replace(/\/$/, '') === ownApiUrl()) sessionStorage.removeItem('minnal_base_url');
-    else sessionStorage.setItem('minnal_base_url', url);
-  } catch { /* storage is blocked: the address is not kept */ }
-}
-function rememberedApiUrl() {
-  try { return sessionStorage.getItem('minnal_base_url'); } catch { return null; }
-}
+const API_URL = new URL('..', window.location.href).href.replace(/\/$/, '');
 
 async function connect() {
-  const url = document.getElementById('base-url-input').value.trim();
-  if (!url) return;
-  state.baseUrl = url;
-  Api.setBaseUrl(url);
-  rememberApiUrl(url);
-
   const badge = document.getElementById('health-badge');
   badge.className = 'badge badge-unknown';
   badge.textContent = '● connecting…';
@@ -2951,7 +2929,7 @@ async function loadStorageStats() {
           <div class="stat-row"><span class="stat-key">Uptime</span>
             <span class="stat-val">${fmtUptime(h.uptime_s)}</span></div>
           <div class="stat-row"><span class="stat-key">Base URL</span>
-            <span class="stat-val" style="font-size:12px">${esc(state.baseUrl)}</span></div>
+            <span class="stat-val" style="font-size:12px">${esc(API_URL)}</span></div>
         </div>
 
         <div class="admin-card">
@@ -4755,10 +4733,7 @@ async function vqRetryEntry(ns, idHex, btn) {
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────────
 async function init() {
-  const url = rememberedApiUrl() ?? ownApiUrl();
-  state.baseUrl = url;
-  document.getElementById('base-url-input').value = url;
-  Api.setBaseUrl(url);
+  Api.setBaseUrl(API_URL);
   await connect();
 }
 
@@ -4771,7 +4746,7 @@ document.addEventListener('keydown', (e) => {
   if (target.tagName !== 'INPUT' || target.type === 'checkbox' || target.type === 'radio') return;
 
   // Walk up through progressively wider containers, click the first primary button found.
-  for (const selector of ['.form-row', '.sub-panel', '#modal-content', '.topbar-url']) {
+  for (const selector of ['.form-row', '.sub-panel', '#modal-content']) {
     const container = target.closest(selector);
     if (!container) continue;
     const btn = container.querySelector('.btn-accent:not([disabled])');
