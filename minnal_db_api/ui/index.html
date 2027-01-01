@@ -6,6 +6,8 @@
   <title>Minnal Store UI</title>
   <link rel="icon" href="img/logo.svg" />
   <link rel="stylesheet" href="css/style.css" />
+  <!-- Here, before the page is drawn, so that the logo never flashes inside another page. -->
+  <script>if (window.self !== window.top) document.documentElement.classList.add('framed');</script>
 </head>
 <body>
   <div class="app">
