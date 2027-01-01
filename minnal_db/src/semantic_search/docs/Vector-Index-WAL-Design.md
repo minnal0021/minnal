@@ -494,14 +494,14 @@ main WAL's tests untouched and passing.
    reassignment) one fsync each instead of a flush of two namespaces. Built
    with a fix it exposed: a clean shutdown must flush with the observers still
    attached (§7).
-7. **minnal_ui**, after step 5: show the log where the main WAL already appears,
+7. **The web console**, after step 5: show the log where the main WAL already appears,
    since it is system-wide. Admin → Storage gets a *Vector index WAL* card beside
    the *WAL* card (the on-disk state of §9a, with its segment list); Admin → Ops
    Metrics gets a *Vector index WAL* card in the engine-wide column (the counters
    of §9a, plus appends per fsync, which is the batch size this design relies
    on). Both cards are hidden when the server does not report them. Tested on a
    scratch server: empty, during ingest, idle past a GC tick, after a SIGKILL
-   restart (minnal_ui has one, dark, theme).
+   restart (the console has one, dark, theme).
 
 ### 9a. What the log reports
 
@@ -642,4 +642,4 @@ above, so the full M5 run checks both.
 3. **Segment size:** 64 MiB, as the main WAL.
 4. **Admin stats:** the vector index WAL's state and counters (§9a) are reported
    from the step that creates them, before the worker uses the log, and shown in
-   minnal_ui's Storage and Ops Metrics tabs (step 7).
+   the web console's Storage and Ops Metrics tabs (step 7).

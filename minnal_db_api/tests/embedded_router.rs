@@ -53,6 +53,12 @@ async fn another_program_can_serve_the_api_under_its_own_path() {
 
     assert_eq!(send(addr, "GET", "/engine/admin/storage/health", None).await.0, 200);
     assert_eq!(send(addr, "GET", "/stores", None).await.0, 404, "nothing outside the path");
+
+    let (status, page) = send(addr, "GET", "/engine/ui/", None).await;
+    assert!(status == 200 && page.starts_with("<!DOCTYPE html>"), "{status}: {page}");
+    assert_eq!(send(addr, "GET", "/engine/ui/js/api.js", None).await.0, 200);
+    assert_eq!(send(addr, "GET", "/engine/ui", None).await.0, 307, "leads to /engine/ui/");
+    assert_eq!(send(addr, "GET", "/engine/ui/README.md", None).await.0, 404);
     assert_eq!(send(addr, "GET", "/health", None).await, (200, "mine".to_owned()));
 
     server.abort();

@@ -928,7 +928,7 @@ Each step is built, tested and reviewed before the next.
    gains `commit_delay_us` under `[sync]`. Update `minnal_db/README.md` (*Durability model*, *WAL
    terms*), `minnal_db/CLAUDE.md`, the `Db` doc comment in `facade/db.rs` and the
    bench comments that describe per-write fsync.
-5. **minnal_ui** (change D): the admin console reads the WAL fields A1 and
+5. **The web console** (change D) reads the WAL fields A1 and
    C change (per-segment entry counts, `wal_fsyncs`, the GC result's
    unpersisted entries); it switches to the cut, pending bytes, `wal_writes`
    and the commit-round counters.

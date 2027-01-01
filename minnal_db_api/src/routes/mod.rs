@@ -1,4 +1,4 @@
-//! The REST API: every route and the handler module it goes to.
+//! The REST API and the web console: every route and the handler module it goes to.
 
 pub mod admin_indices;
 pub mod admin_metrics;
@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod kv;
 pub mod semantic_search;
 pub mod stores;
+mod ui;
 
 use axum::{
     Router,
@@ -53,7 +54,7 @@ pub(crate) fn decode_cursor(s: &str) -> Result<Vec<u8>, AppError> {
     minnal_db::hex_to_bytes(s).ok_or_else(|| minnal_db::DocStoreError::InvalidId("cursor must be an even-length string of hex digits".into()).into())
 }
 
-/// Every route of the REST API, over `state`.
+/// Every route of the REST API, over `state`, and the web console at `/ui/`.
 pub fn router(state: AppState) -> Router {
     Router::new()
         // ── Admin / storage diagnostics (read) ───────────────────────────────
@@ -169,6 +170,8 @@ pub fn router(state: AppState) -> Router {
             "/stores/{ns}/kv/semantic-search",
             post(kv::search_kv_semantic).get(reserved_key).put(reserved_key).delete(reserved_key),
         )
+        // ── The web console ───────────────────────────────────────────────────
+        .merge(ui::router())
         .with_state(state)
 }
 
